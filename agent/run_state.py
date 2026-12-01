@@ -1,12 +1,13 @@
 """独立运行记录：描述一次任务从创建、执行、等待到终态的独立生命周期。"""
 from __future__ import annotations
 
+import copy
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
-
+ 
 RUN_RECORD_VERSION = 1
 
 def _new_run_id() -> str:
@@ -32,6 +33,30 @@ def _require_timestamp(
         raise ValueError(f"运行记录缺少有效的时间戳 {key}: {value!r}")
     return float(value)
 
+def _require_optional_timestamp(
+    raw: dict[str, Any],
+    key: str,
+) -> float | None:
+    if key not in raw or raw[key] is None:
+        return None
+    return _require_timestamp(
+        raw,
+        key,
+    )
+
+def _clean_trace_ids(raw_ids: Any) -> list[str]:
+    """校验并按顺序去重 trace_ids，保留单次运行关联的多条执行追踪。"""
+    if not isinstance(raw_ids, list):
+        raise ValueError("trace_ids 必须是字符串列表")
+    cleaned: list[str] = []
+    for item in raw_ids:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"trace_ids 包含无效标识: {item!r}")
+        tid = item.strip()
+        if tid not in cleaned:
+            cleaned.append(tid)
+    return cleaned
+
 class RunPhase(str, Enum):
     """一次任务执行的生命周期阶段（与 SessionState.RunStatus 并列演进）。"""
 
@@ -52,6 +77,9 @@ class RunRecord:
     phase: RunPhase = RunPhase.CREATED
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    trace_ids: list[str] = field(default_factory=list)
+    result: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.session_id, str) or not self.session_id.strip():
@@ -65,6 +93,25 @@ class RunRecord:
                 self.phase = RunPhase(self.phase)
             except ValueError as exc:
                 raise ValueError(f"无效的运行阶段: {self.phase!r}") from exc
+        self.trace_ids = _clean_trace_ids(self.trace_ids)
+        if self.result is not None:
+            if not isinstance(self.result, dict):
+                raise ValueError("result 必须是字典对象或 None")
+            self.result = copy.deepcopy(self.result)
+
+    @property
+    def is_terminal(self) -> bool:
+        """判断当前运行是否已进入不可逆终态。"""
+        return self.phase in (
+            RunPhase.COMPLETED,
+            RunPhase.FAILED,
+            RunPhase.CANCELLED,
+        )
+
+    @property
+    def latest_trace_id(self) -> str | None:
+        """返回最近一次执行或恢复关联的 trace_id。"""
+        return self.trace_ids[-1] if self.trace_ids else None
 
     def to_record(self) -> dict[str, Any]:
         """导出可 JSON 序列化的持久化字典，显式携带记录版本号。"""
@@ -75,6 +122,9 @@ class RunRecord:
             "phase": self.phase.value,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "finished_at": self.finished_at,
+            "trace_ids": list(self.trace_ids),
+            "result": copy.deepcopy(self.result) if self.result is not None else None,
         }
 
     @classmethod
@@ -111,6 +161,15 @@ class RunRecord:
             if "updated_at" in raw
             else created_at
         )
+        finished_at = _require_optional_timestamp(
+            raw,
+            "finished_at",
+        )
+        trace_ids = _clean_trace_ids(raw.get("trace_ids", []))
+        raw_result = raw.get("result")
+        if raw_result is not None and not isinstance(raw_result, dict):
+            raise ValueError("运行记录的 result 必须是字典对象或 None")
+
         raw_version = raw.get(
             "version",
             RUN_RECORD_VERSION,
@@ -128,5 +187,8 @@ class RunRecord:
             phase=phase,
             created_at=created_at,
             updated_at=updated_at,
+            finished_at=finished_at,
+            trace_ids=trace_ids,
+            result=copy.deepcopy(raw_result) if raw_result is not None else None,
             version=raw_version,
-        )               
+        )          

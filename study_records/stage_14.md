@@ -1,6 +1,6 @@
 # 阶段 14 学习记录
 
-阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1 已验收通过，进入 14.2 状态转移与事件关联）**。
+阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.2 已验收通过，进入 14.3 通用挂起与唤醒）**。
 
 ## 目标与全局位置
 
@@ -24,9 +24,9 @@
 
 | 环节 | 主题 | 状态 | 实际提交 |
 | --- | --- | --- | --- |
-| 14.1 | 运行状态存储 | ✅ 已完成 | `study(stage-14.1)` |
-| 14.2 | 状态转移与事件关联 | 🔄 进行中 | 待提交 |
-| 14.3 | 通用挂起与唤醒 | ⏳ 待开始 | 待提交 |
+| 14.1 | 运行状态存储 | ✅ 已完成 | `59b00e5` |
+| 14.2 | 状态转移与事件关联 | ✅ 已完成 | `study(stage-14.2)` |
+| 14.3 | 通用挂起与唤醒 | 🔄 进行中 | 待提交 |
 | 14.4 | 取消、截止和并发控制 | ⏳ 待开始 | 待提交 |
 | 14.5 | 生命周期联验 | ⏳ 待开始 | 待提交 |
 
@@ -97,7 +97,39 @@
 
 | 项目 | 记录 |
 | --- | --- |
-| 当前状态 | 已开始（2026-12-01 16:12） |
+| 当前状态 | 14.2 全部验收通过 |
+| 实际改动文件 | `agent/run_state.py`（补 `finished_at`/`trace_ids`/`result` 与 `is_terminal`/`latest_trace_id`）、`agent/run_lifecycle.py`（状态转移白名单、`InvalidPhaseTransitionError`、`bind_trace`/`start_run_trace`、`phase_changed_event`、`RunLifecycle`） |
+| 实际命令与输出 | `1_flow_ok: True \| phases: ['CREATED->RUNNING', 'RUNNING->WAITING', 'WAITING->RUNNING', 'RUNNING->COMPLETED'] \| traces_linked: True \| result_exact: True`<br>`2_guards_ok: ['terminal_locked', 'created_to_completed', 'created_to_waiting', 'missing_terminal_result', 'phase_result_mismatch', 'waiting_to_completed'] \| terminal_unchanged: True`<br>`3_cancel_and_fail_ok: True \| fail_code: init_failed`<br>`py -m pytest -q` → **`78 passed in 2.28s`** |
+| 问题与修复 | 首次修改 `agent/run_state.py` 时误删 `_require_timestamp()` 导致 5 项单测 `NameError`；补回函数后全量验证与 78 项单测一次通过 |
+| 掌握情况 | 已掌握受控状态机转移表、单运行多 Trace 双向关联、终态 `TaskResult` 强约束锁定与事件标准化生成 |
+| 下一步 | 进入 14.3 通用挂起与唤醒（`agent/run_wait.py` + `pending_wait` 原子持久化支持） |
+| 提交号与学习时长 | `study(stage-14.2)`；2026-12-01 `16:12 ~ 16:43`（31 分钟） |
+
+---
+
+## 14.3 通用挂起与唤醒
+
+### 目标与模块
+
+- **小幅补充 `agent/run_state.py` 与 `agent/run_lifecycle.py`**：在 `RunRecord` 增加可选字段 `pending_wait`，并在 `RunLifecycle.transition()` 中与阶段变更**同一次原子落盘**（进入 `WAITING` 写入 `pending_wait`，离开 `WAITING` 自动清空），杜绝半提交脏状态。
+- **新增 `agent/run_wait.py`**：
+  - `WaitKind`（`APPROVAL` / `USER_INPUT` / `EXTERNAL_SIGNAL`）
+  - `WaitRecord`（含稳定 `wait_id`、JSON 往返、以及与 V1.0 `PendingApproval` 的双向适配 `from_pending_approval` / `to_pending_approval`）
+  - `ResumeInput`、`WaitMismatchError`、`validate_resume_input()`（严格校验 `wait_id`、等待类型与各类续跑参数）
+  - `RunWaitManager`（`suspend()` / `resume()`，校验失败不修改存储状态，成功后原子切回 `RUNNING` 并清空 `pending_wait`）
+
+### 预期验收
+
+- 审批等待：通过 `WaitRecord.from_pending_approval()` 挂起落盘后，读回可无损还原 `PendingApproval`；漏审批或传错类型均抛 `WaitMismatchError` 且保持 `WAITING`；合法审批唤醒同一 `run_id` 并返回 `approved`/`rejected` 清单。
+- 补输入等待：缺失必填字段被拒绝；补齐必填字段后成功唤醒同一 `run_id`。
+- 外部信号等待：`signal_key` 或 `wait_id` 不匹配被拒绝；匹配后成功唤醒并透传回执数据。
+- 等待中取消自动清空 `pending_wait`，且既有 78 项单测继续全绿。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 已开始（2026-12-01 16:43） |
 | 实际改动文件 | 待填写 |
 | 实际命令与输出 | 待填写 |
 | 问题与修复 | 待填写 |
