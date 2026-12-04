@@ -1,6 +1,6 @@
 # 阶段 14 学习记录
 
-阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.2 已验收通过，下次接续 14.3 通用挂起与唤醒）**。
+阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.2 已验收通过；14.3 通用挂起与唤醒已保存 WIP 进度）**。
 
 ## 目标与全局位置
 
@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | 14.1 | 运行状态存储 | ✅ 已完成 | `59b00e5` |
 | 14.2 | 状态转移与事件关联 | ✅ 已完成 | `927dce1` |
-| 14.3 | 通用挂起与唤醒 | ⏳ 待开始 | 待提交 |
+| 14.3 | 通用挂起与唤醒 | 🔄 进行中（WIP） | `wip(stage-14.3)` |
 | 14.4 | 取消、截止和并发控制 | ⏳ 待开始 | 待提交 |
 | 14.5 | 生命周期联验 | ⏳ 待开始 | 待提交 |
 
@@ -129,15 +129,18 @@
 
 | 项目 | 记录 |
 | --- | --- |
-| 当前状态 | 待开始（方案已准备完毕，下次会话直接手写并验收） |
-| 实际改动文件 | 待填写 |
-| 实际命令与输出 | 待填写 |
-| 问题与修复 | 待填写 |
-| 掌握情况 | 待填写 |
-| 下一步 | 待填写 |
-| 提交号与学习时长 | 待填写 |
+| 当前状态 | 🔄 进行中（2026-12-04 下班前 WIP 存档，尚未完成验收） |
+| 实际改动文件 | `agent/run_state.py`（`pending_wait` 4 处已补齐）、`agent/run_lifecycle.py`（`transition()` 已补 `pending_wait`，`pause()` 尚待透传）、`agent/run_wait.py`（已写至第 137 行 `WaitRecord.to_pending_approval()`） |
+| 实际命令与输出 | `imports_ok: True`；`py -m pytest -q` → **`78 passed in 2.40s`**（基线未破坏） |
+| 问题与修复 | 暂无报错；14.3 剩余待补：`run_lifecycle.py` 的 `pause()` 透传 `pending_wait`，以及 `run_wait.py` 后半段（`for_user_input`、`for_external_signal`、`to_record`/`from_record`、`ResumeInput`、`validate_resume_input`、`get_pending_wait`、`ResumeOutcome`、`RunWaitManager`）与 4 项验收 |
+| 掌握情况 | 待 14.3 验收完成后补充 |
+| 下一步 | 补全 `run_lifecycle.py` 的 `pause()` 与 `run_wait.py` 后半段并跑 14.3 验收 |
+| 提交号与学习时长 | `wip(stage-14.3)`；2026-12-04 中途零散编码（未精确计时，待 14.3 完结时按实际口述补录） |
 
 ## 交给下一次会话
 
-- **14.1（`59b00e5`）与 14.2（`927dce1`）已全部验收并推送**，全量 78 项测试通过。
-- 下次直接从 **14.3 通用挂起与唤醒** 开始：给 `agent/run_state.py`、`agent/run_lifecycle.py` 补原子 `pending_wait` 支持，并手写 `agent/run_wait.py` 完成审批/补输入/外部信号三类挂起与唤醒验收。
+- **14.1（`59b00e5`）与 14.2（`927dce1`）已全部验收**，**14.3 已保存 WIP 检查点**并推送 `origin/main`（78 passed）。
+- 下次打开后直接接续 **14.3 通用挂起与唤醒** 剩余部分：
+  1. `agent/run_lifecycle.py` 第 266 行 `pause()` 补 `pending_wait` 参数并透传给 `self.transition(...)`；
+  2. `agent/run_wait.py` 从第 137 行接着补写 `for_user_input` / `for_external_signal` / `to_record` / `from_record`、`ResumeInput`、`validate_resume_input`、`get_pending_wait`、`ResumeOutcome`、`RunWaitManager`；
+  3. 跑完 14.3 的 4 项验收 + `py -m pytest -q`，再正式结算提交 `study(stage-14.3)`。

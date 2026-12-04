@@ -1,6 +1,7 @@
 """运行生命周期管理：合法状态转移、Trace 双向关联、终态结果锁定与事件输出。"""
 from __future__ import annotations
 
+import copy
 import time
 from typing import Any
 
@@ -181,6 +182,7 @@ class RunLifecycle:
         result: TaskResult | None = None,
         trace: Trace | None = None,
         reason: str = "",
+        pending_wait: dict[str, Any] | None = None,
     ) -> tuple[RunRecord, AgentEvent]:
         """执行受控状态转移：严格校验路径与终态结果，落盘后返回最新记录和事件。"""
         record = await self.store.get(run_id)
@@ -214,7 +216,8 @@ class RunLifecycle:
                 )
         elif result is not None:
             raise ValueError(f"非终态 {to_phase.value} 不能提前绑定最终 TaskResult")
-
+        if to_phase is not RunPhase.WAITING and pending_wait is not None:
+            raise ValueError(f"非等待阶段 {to_phase.value} 不能绑定 pending_wait")
         if trace is not None:
             bind_trace(
                 record,
@@ -227,7 +230,14 @@ class RunLifecycle:
         if to_phase in TERMINAL_PHASES and result is not None:
             record.finished_at = now
             record.result = result.to_record()
-
+        if to_phase is RunPhase.WAITING:
+            record.pending_wait = (
+                copy.deepcopy(pending_wait)
+                if pending_wait is not None
+                else None
+            )
+        else:
+            record.pending_wait = None
         await self.store.save(record)
         event = phase_changed_event(
             record,

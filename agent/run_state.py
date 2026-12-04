@@ -80,24 +80,37 @@ class RunRecord:
     finished_at: float | None = None
     trace_ids: list[str] = field(default_factory=list)
     result: dict[str, Any] | None = None
+    pending_wait: dict[str, Any] | None = None
+
 
     def __post_init__(self) -> None:
         if not isinstance(self.session_id, str) or not self.session_id.strip():
             raise ValueError("session_id 不能为空")
+
         if not isinstance(self.run_id, str) or not self.run_id.strip():
             raise ValueError("run_id 不能为空")
+
         self.session_id = self.session_id.strip()
+
         self.run_id = self.run_id.strip()
+
         if not isinstance(self.phase, RunPhase):
             try:
                 self.phase = RunPhase(self.phase)
             except ValueError as exc:
                 raise ValueError(f"无效的运行阶段: {self.phase!r}") from exc
+
         self.trace_ids = _clean_trace_ids(self.trace_ids)
+
         if self.result is not None:
             if not isinstance(self.result, dict):
                 raise ValueError("result 必须是字典对象或 None")
             self.result = copy.deepcopy(self.result)
+
+        if self.pending_wait is not None:
+            if not isinstance(self.pending_wait, dict):
+                raise ValueError("pending_wait 必须是字典对象或 None")
+            self.pending_wait = copy.deepcopy(self.pending_wait)
 
     @property
     def is_terminal(self) -> bool:
@@ -125,6 +138,11 @@ class RunRecord:
             "finished_at": self.finished_at,
             "trace_ids": list(self.trace_ids),
             "result": copy.deepcopy(self.result) if self.result is not None else None,
+            "pending_wait": (
+                copy.deepcopy(self.pending_wait)
+                if self.pending_wait is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -169,7 +187,9 @@ class RunRecord:
         raw_result = raw.get("result")
         if raw_result is not None and not isinstance(raw_result, dict):
             raise ValueError("运行记录的 result 必须是字典对象或 None")
-
+        raw_wait = raw.get("pending_wait")
+        if raw_wait is not None and not isinstance(raw_wait, dict):
+            raise ValueError("运行记录的 pending_wait 必须是字典对象或 None")
         raw_version = raw.get(
             "version",
             RUN_RECORD_VERSION,
@@ -191,4 +211,9 @@ class RunRecord:
             trace_ids=trace_ids,
             result=copy.deepcopy(raw_result) if raw_result is not None else None,
             version=raw_version,
+            pending_wait=(
+                copy.deepcopy(raw_wait)
+                if raw_wait is not None
+                else None
+            ),
         )          
