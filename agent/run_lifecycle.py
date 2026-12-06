@@ -156,6 +156,7 @@ class RunLifecycle:
         session_id: str,
         *,
         run_id: str | None = None,
+        deadline_at: float | None = None,
         trace: Trace | None = None,
     ) -> RunRecord:
         """创建一条处于 CREATED 阶段的新运行并持久化。"""
@@ -163,9 +164,13 @@ class RunLifecycle:
             record = RunRecord(
                 session_id=session_id,
                 run_id=run_id,
+                deadline_at=deadline_at,
             )
         else:
-            record = RunRecord(session_id=session_id)
+            record = RunRecord(
+                session_id=session_id,
+                deadline_at=deadline_at,
+            )
         if trace is not None:
             bind_trace(
                 record,
@@ -279,7 +284,7 @@ class RunLifecycle:
             trace=trace,
             reason=reason,
         )
-        
+
     async def complete(
         self,
         run_id: str,

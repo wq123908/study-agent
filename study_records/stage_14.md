@@ -1,6 +1,6 @@
 # 阶段 14 学习记录
 
-阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.3 已验收通过，下次接续 14.4 取消、截止和并发控制）**。
+阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.4 已验收通过，下次接续 14.5 生命周期联验）**。
 
 ## 目标与全局位置
 
@@ -26,8 +26,8 @@
 | --- | --- | --- | --- |
 | 14.1 | 运行状态存储 | ✅ 已完成 | `59b00e5` |
 | 14.2 | 状态转移与事件关联 | ✅ 已完成 | `927dce1` |
-| 14.3 | 通用挂起与唤醒 | ✅ 已完成 | `study(stage-14.3)` |
-| 14.4 | 取消、截止和并发控制 | ⏳ 待开始 | 待提交 |
+| 14.3 | 通用挂起与唤醒 | ✅ 已完成 | `05b5832` |
+| 14.4 | 取消、截止和并发控制 | ✅ 已完成 | `study(stage-14.4)` |
 | 14.5 | 生命周期联验 | ⏳ 待开始 | 待提交 |
 
 ---
@@ -137,7 +137,31 @@
 | 下一步 | 进入 14.4 取消、截止和并发控制（取消语义、deadline 到期控制、同运行执行权互斥与检查点更新） |
 | 提交号与学习时长 | `study(stage-14.3)`（接续 `0e7216a`）；2026-12-06 `14:27 ~ 14:49`（23 分钟，不含 `12:02–14:27` 间隔；含 12-04 前置 WIP） |
 
+---
+
+## 14.4 取消、截止和并发控制
+
+### 目标与模块
+
+- **扩展 `agent/run_state.py` 与 `agent/run_lifecycle.py`**：在 `RunRecord` 补充向后兼容的可选字段 `deadline_at`（截止时间戳）与 `checkpoint`（检查点字典），`RunLifecycle.create_run()` 支持透传 `deadline_at`。
+- **新增 `agent/run_control.py`**：
+  - 异常体系：`RunAlreadyActiveError`、`RunCancelledError`、`RunDeadlineExceededError`
+  - `CancellationToken`：基于 `asyncio.Event` 的幂等协作取消令牌，提供 `request_cancel()`、`remaining_seconds()`、`is_expired()`、`check()`、`wait_cancelled()`
+  - `RunController`：短临界区按 `run_id` 互斥锁 + `_active_tokens` 执行权租约表，提供 `acquire()`、`resume_and_acquire()`、`request_cancel()`、`update_checkpoint()`、`enforce_deadline()`，保证不跨 `yield` 持锁防死锁、重复并发恢复仅放行一次、异常/超时自动收尾终态并释放执行权。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 14.4 全部验收通过 |
+| 实际改动文件 | `agent/run_state.py`（补 `deadline_at`/`checkpoint` 校验与 JSON 往返）、`agent/run_lifecycle.py`（`create_run()` 透传 `deadline_at`）、`agent/run_control.py`（三大控制异常、`CancellationToken`、`RunController`） |
+| 实际命令与输出 | 第 1 步：`record_ok: True`、`token_ok: True`<br>第 2 步：`1_wait_cancel: True`、`2_run_cancel: True`、`3_dup_resume_guard: True`、`4_deadline_ok: True`<br>`py -m pytest -q` → **`78 passed in 1.67s`** |
+| 问题与修复 | 第 1 步 `run_state.py` 的 `from_record()` 漏补 2 个新字段读回导致 `record_ok: False`，补全后通过；第 2 步 `class RunController:` 行多缩进 4 空格，改顶格后一次性全绿 |
+| 掌握情况 | 已掌握短锁抢租约防死锁模式、等待中即时取消 vs 执行中协作取消双轨语义、`resume_and_acquire` 并发防重、截止超时自动固化 `FAILED` 与检查点原子更新 |
+| 下一步 | 进入 14.5 生命周期联验（接入 `agent/engine/core.py` 执行入口，跑通新建→挂起→跨进程/新实例重启→恢复→终态 + 补齐阶段 14 单元测试套件 + 全量回归与离线评测） |
+| 提交号与学习时长 | `study(stage-14.4)`；2026-12-06 `14:51 ~ 15:27`（36 分钟） |
+
 ## 交给下一次会话
 
-- **14.1（`59b00e5`）、14.2（`927dce1`）与 14.3（`study(stage-14.3)`）已全部验收并推送**，全量 78 项测试通过。
-- 下次直接从 **14.4 取消、截止和并发控制** 开始：实现等待中/执行中取消、任务截止时间（`deadline`）、同一 `run_id` 执行权互斥防并发重复恢复与检查点更新。
+- **14.1（`59b00e5`）、14.2（`927dce1`）、14.3（`05b5832`）与 14.4（`study(stage-14.4)`）已全部验收并推送**，全量 78 项测试通过。
+- 下次直接进入 **14.5 生命周期联验（阶段 14 收官）**：把 `RunStore` / `RunLifecycle` / `RunWaitManager` / `RunController` 接入 `agent/engine/core.py` 原执行入口（100% 保留 V1.0 旧调用行为），离线跑通 新建→挂起→重启→恢复→终态，并补齐阶段 14 自动化单测与全量回归。

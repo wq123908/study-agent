@@ -81,6 +81,8 @@ class RunRecord:
     trace_ids: list[str] = field(default_factory=list)
     result: dict[str, Any] | None = None
     pending_wait: dict[str, Any] | None = None
+    deadline_at: float | None = None
+    checkpoint: dict[str, Any] | None = None
 
 
     def __post_init__(self) -> None:
@@ -112,6 +114,15 @@ class RunRecord:
                 raise ValueError("pending_wait 必须是字典对象或 None")
             self.pending_wait = copy.deepcopy(self.pending_wait)
 
+        if self.deadline_at is not None:
+            if isinstance(self.deadline_at, bool) or not isinstance(self.deadline_at, (int, float)):
+                raise ValueError(f"无效的截止时间 deadline_at: {self.deadline_at!r}")
+            self.deadline_at = float(self.deadline_at)
+        if self.checkpoint is not None:
+            if not isinstance(self.checkpoint, dict):
+                raise ValueError("checkpoint 必须是字典对象或 None")
+            self.checkpoint = copy.deepcopy(self.checkpoint)
+
     @property
     def is_terminal(self) -> bool:
         """判断当前运行是否已进入不可逆终态。"""
@@ -141,6 +152,12 @@ class RunRecord:
             "pending_wait": (
                 copy.deepcopy(self.pending_wait)
                 if self.pending_wait is not None
+                else None
+            ),
+            "deadline_at": self.deadline_at,
+            "checkpoint": (
+                copy.deepcopy(self.checkpoint)
+                if self.checkpoint is not None
                 else None
             ),
         }
@@ -190,6 +207,13 @@ class RunRecord:
         raw_wait = raw.get("pending_wait")
         if raw_wait is not None and not isinstance(raw_wait, dict):
             raise ValueError("运行记录的 pending_wait 必须是字典对象或 None")
+        deadline_at = _require_optional_timestamp(
+            raw,
+            "deadline_at",
+        )
+        raw_checkpoint = raw.get("checkpoint")
+        if raw_checkpoint is not None and not isinstance(raw_checkpoint, dict):
+            raise ValueError("运行记录的 checkpoint 必须是字典对象或 None")
         raw_version = raw.get(
             "version",
             RUN_RECORD_VERSION,
@@ -216,4 +240,10 @@ class RunRecord:
                 if raw_wait is not None
                 else None
             ),
+            deadline_at=deadline_at,
+            checkpoint=(
+                copy.deepcopy(raw_checkpoint)
+                if raw_checkpoint is not None
+                else None
+            ),             
         )          
