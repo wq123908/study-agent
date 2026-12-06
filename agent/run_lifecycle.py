@@ -268,16 +268,18 @@ class RunLifecycle:
         run_id: str,
         *,
         reason: str = "waiting",
+        pending_wait: dict[str, Any] | None = None,  # ← 新增
         trace: Trace | None = None,
     ) -> tuple[RunRecord, AgentEvent]:
         """将运行中的任务挂起进入 WAITING。"""
         return await self.transition(
             run_id,
             RunPhase.WAITING,
+            pending_wait=pending_wait,               # ← 新增
             trace=trace,
             reason=reason,
         )
-
+        
     async def complete(
         self,
         run_id: str,

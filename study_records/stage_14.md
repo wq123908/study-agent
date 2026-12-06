@@ -1,6 +1,6 @@
 # 阶段 14 学习记录
 
-阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.2 已验收通过；14.3 通用挂起与唤醒已保存 WIP 进度）**。
+阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.3 已验收通过，下次接续 14.4 取消、截止和并发控制）**。
 
 ## 目标与全局位置
 
@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | 14.1 | 运行状态存储 | ✅ 已完成 | `59b00e5` |
 | 14.2 | 状态转移与事件关联 | ✅ 已完成 | `927dce1` |
-| 14.3 | 通用挂起与唤醒 | 🔄 进行中（WIP） | `wip(stage-14.3)` |
+| 14.3 | 通用挂起与唤醒 | ✅ 已完成 | `study(stage-14.3)` |
 | 14.4 | 取消、截止和并发控制 | ⏳ 待开始 | 待提交 |
 | 14.5 | 生命周期联验 | ⏳ 待开始 | 待提交 |
 
@@ -129,18 +129,15 @@
 
 | 项目 | 记录 |
 | --- | --- |
-| 当前状态 | 🔄 进行中（2026-12-04 下班前 WIP 存档，尚未完成验收） |
-| 实际改动文件 | `agent/run_state.py`（`pending_wait` 4 处已补齐）、`agent/run_lifecycle.py`（`transition()` 已补 `pending_wait`，`pause()` 尚待透传）、`agent/run_wait.py`（已写至第 137 行 `WaitRecord.to_pending_approval()`） |
-| 实际命令与输出 | `imports_ok: True`；`py -m pytest -q` → **`78 passed in 2.40s`**（基线未破坏） |
-| 问题与修复 | 暂无报错；14.3 剩余待补：`run_lifecycle.py` 的 `pause()` 透传 `pending_wait`，以及 `run_wait.py` 后半段（`for_user_input`、`for_external_signal`、`to_record`/`from_record`、`ResumeInput`、`validate_resume_input`、`get_pending_wait`、`ResumeOutcome`、`RunWaitManager`）与 4 项验收 |
-| 掌握情况 | 待 14.3 验收完成后补充 |
-| 下一步 | 补全 `run_lifecycle.py` 的 `pause()` 与 `run_wait.py` 后半段并跑 14.3 验收 |
-| 提交号与学习时长 | `wip(stage-14.3)`；2026-12-04 中途零散编码（未精确计时，待 14.3 完结时按实际口述补录） |
+| 当前状态 | 14.3 全部验收通过 |
+| 实际改动文件 | `agent/run_state.py`（`pending_wait` 字段、深拷贝校验与 JSON 往返）、`agent/run_lifecycle.py`（`transition()` 与 `pause()` 原子写入/自动清零 `pending_wait`）、`agent/run_wait.py`（`WaitKind`、`WaitMismatchError`、`WaitRecord` 含三类工厂与 `PendingApproval` 双向适配、`ResumeInput`、`ResumeOutcome`、`get_pending_wait`、`validate_resume_input`、`RunWaitManager`） |
+| 实际命令与输出 | `1_approval_ok: True \| res: ['c_pay'] ['c_mail']`<br>`2_user_input_ok: True`<br>`3_signal_ok: True`<br>`4_cancel_cleared: True`<br>`py -m pytest -q` → **`78 passed in 1.13s`** |
+| 问题与修复 | 录入 `for_user_input` 时 `@classmethod` 行多打 1 个空格导致 `IndentationError`，删掉 1 空格后全流程一次零报错通过 |
+| 掌握情况 | 已掌握 `pending_wait` 与阶段变更同一次原子落盘及离开 `WAITING` 自动清零机制、三类统一等待单与 V1.0 `PendingApproval` 双向复用、防重放 `wait_id` / 过期时间 / 布尔审批全覆盖 / 必填字段 / `signal_key` 校验及“先全检后落盘”的唤醒协调模式 |
+| 下一步 | 进入 14.4 取消、截止和并发控制（取消语义、deadline 到期控制、同运行执行权互斥与检查点更新） |
+| 提交号与学习时长 | `study(stage-14.3)`（接续 `0e7216a`）；2026-12-06 `14:27 ~ 14:49`（23 分钟，不含 `12:02–14:27` 间隔；含 12-04 前置 WIP） |
 
 ## 交给下一次会话
 
-- **14.1（`59b00e5`）与 14.2（`927dce1`）已全部验收**，**14.3 已保存 WIP 检查点**并推送 `origin/main`（78 passed）。
-- 下次打开后直接接续 **14.3 通用挂起与唤醒** 剩余部分：
-  1. `agent/run_lifecycle.py` 第 266 行 `pause()` 补 `pending_wait` 参数并透传给 `self.transition(...)`；
-  2. `agent/run_wait.py` 从第 137 行接着补写 `for_user_input` / `for_external_signal` / `to_record` / `from_record`、`ResumeInput`、`validate_resume_input`、`get_pending_wait`、`ResumeOutcome`、`RunWaitManager`；
-  3. 跑完 14.3 的 4 项验收 + `py -m pytest -q`，再正式结算提交 `study(stage-14.3)`。
+- **14.1（`59b00e5`）、14.2（`927dce1`）与 14.3（`study(stage-14.3)`）已全部验收并推送**，全量 78 项测试通过。
+- 下次直接从 **14.4 取消、截止和并发控制** 开始：实现等待中/执行中取消、任务截止时间（`deadline`）、同一 `run_id` 执行权互斥防并发重复恢复与检查点更新。
