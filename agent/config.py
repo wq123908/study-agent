@@ -81,6 +81,10 @@ class Config:
         return self.data_dir / "traces"
 
     @property
+    def runs_dir(self) -> Path:
+        return self.data_dir / "runs"
+        
+    @property
     def workspace_dir(self) -> Path:
         return self.data_dir / "workspace"
 

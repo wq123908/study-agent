@@ -35,6 +35,25 @@ from agent.observability.tracer import (
 from agent.state import PendingApproval, RunStatus, SessionState
 from agent.tools.base import ToolContext
 from agent.tools.executor import ToolExecutor
+from agent.result import TaskError, TaskOutcome, TaskResult
+from agent.run_control import (
+    CancellationToken,
+    RunAlreadyActiveError,
+    RunCancelledError,
+    RunController,
+    RunDeadlineExceededError,
+)
+from agent.run_lifecycle import RunLifecycle
+from agent.run_state import RunPhase, RunRecord
+from agent.run_store import InMemoryRunStore, RunStore
+from agent.run_wait import (
+    ResumeInput,
+    RunWaitManager,
+    WaitKind,
+    WaitMismatchError,
+    WaitRecord,
+    get_pending_wait,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +82,7 @@ class Agent:
         max_input_chars: int = 8000,
         tracer: Tracer | None = None,
         workspace_dir: str | Path | None = None,
+        run_store: RunStore | None = None,
     ) -> None:
         self.llm = llm
         self.memory = memory
@@ -74,6 +94,13 @@ class Agent:
         self.tracer = tracer or Tracer()
         self.workspace_dir = Path(workspace_dir) if workspace_dir else None
         self._running: set[str] = set()     # 单进程会话互斥集合（多实例可换分布式锁）
+        self.run_store: RunStore = run_store or InMemoryRunStore()
+        self.run_lifecycle = RunLifecycle(self.run_store)
+        self.run_wait = RunWaitManager(self.run_lifecycle)
+        self.run_controller = RunController(
+            self.run_lifecycle,
+            wait_manager=self.run_wait,
+        )
 
     # ================================================================== 底层原子零件
     async def _call_llm(
@@ -245,6 +272,8 @@ class Agent:
         session_id: str,
         user_input: str,
         user_id: str = "default",
+        *,
+        deadline_at: float | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """处理一条用户输入，以事件流形式返回整个推理过程。"""
         text = (user_input or "").strip()
@@ -265,19 +294,25 @@ class Agent:
             session_id=session_id,
             user_id=user_id,
             trace_input=text,
-            body=self._chat_body(
+            create_run=True,
+            deadline_at=deadline_at,
+            body_fn=lambda rid, tok: self._chat_body(
                 session_id,
                 user_id,
                 text,
+                run_id=rid,
+                token=tok,
             ),
         ):
-            yield event    
+            yield event
 
     async def chat(
         self,
         session_id: str,
         user_input: str,
         user_id: str = "default",
+        *,
+        deadline_at: float | None = None,
     ) -> dict[str, Any]:
         """非流式便捷接口：汇总事件流为最终结果。"""
         return await collect(
@@ -285,6 +320,7 @@ class Agent:
                 session_id,
                 user_input,
                 user_id,
+                deadline_at=deadline_at,
             )
         )
 
@@ -294,18 +330,107 @@ class Agent:
     async def reset(self, session_id: str) -> bool:
         return await self.memory.clear(session_id)
 
-    # ================================================================== 运行框架
+    # ================================================================== 运行生命周期（V2.0）
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        return await self.run_store.load(run_id)
+
+    async def list_runs(self, session_id: str) -> list[RunRecord]:
+        return await self.run_store.list_by_session(session_id)
+
+    async def cancel_run(
+        self,
+        run_id: str,
+        *,
+        reason: str = "cancelled",
+    ) -> RunRecord:
+        record, _ = await self.run_controller.request_cancel(
+            run_id,
+            reason=reason,
+        )
+        if record.phase is RunPhase.CANCELLED:
+            state = await self.memory.load(record.session_id)
+            if state.status == RunStatus.WAITING_APPROVAL:
+                state.status = RunStatus.IDLE
+                state.pending = None
+                await self.memory.commit(state)
+        return record
+
+    async def _find_waiting_run_id(self, session_id: str) -> str | None:
+        runs = await self.run_store.list_by_session(session_id)
+        for rec in reversed(runs):
+            if rec.phase is RunPhase.WAITING:
+                return rec.run_id
+        return None
+
+    async def _complete_run(
+        self,
+        run_id: str,
+        *,
+        content: str,
+        steps: int,
+        truncated: bool,
+        trace: Trace | None = None,
+    ) -> None:
+        result = TaskResult(
+            run_id=run_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            run_phase=RunPhase.COMPLETED,
+            text=content,
+            data={
+                "steps": steps,
+                "truncated": truncated,
+            },
+        )
+        await self.run_lifecycle.complete(
+            run_id,
+            result,
+            trace=trace,
+        )
+
+    async def _fail_run(
+        self,
+        run_id: str,
+        *,
+        code: str,
+        message: str,
+        trace: Trace | None = None,
+    ) -> None:
+        rec = await self.run_store.load(run_id)
+        if rec is None or rec.is_terminal:
+            return
+        await self.run_lifecycle.fail(
+            run_id,
+            TaskError(
+                code=code,
+                message=message,
+                source="engine",
+                retryable=False,
+            ),
+            trace=trace,
+            reason=code,
+        )
+    
     async def _guarded_run(
         self,
         name: str,
         session_id: str,
         user_id: str,
         trace_input: Any,
-        body: AsyncIterator[AgentEvent],
+        body_fn: Any,
+        *,
+        create_run: bool = False,
+        run_id: str | None = None,
+        deadline_at: float | None = None,
+        resume_input: ResumeInput | None = None,
     ) -> AsyncIterator[AgentEvent]:
-        """统一处理：会话互斥、Trace 生命周期、异常兜底。"""
+        """统一处理：会话与运行互斥、Trace 双向关联、生命周期落盘与异常兜底。"""
+        if run_id is not None and self.run_controller.is_active(run_id):
+            yield error_event(
+                "run_busy",
+                f"运行 {run_id} 正在恢复或执行中，请勿重复提交",
+            )
+            return
         if session_id in self._running:
-            await body.aclose()
             yield error_event(
                 "session_busy",
                 "该会话正在处理上一条消息，请稍后再试",
@@ -321,49 +446,171 @@ class Agent:
         tokens = activate_trace(trace)
         self._running.add(session_id)
         error: str | None = None
-        try:
+        active_run_id: str | None = run_id
+
+        async def _consume(
+            rid: str | None,
+            tok: CancellationToken | None,
+        ) -> AsyncIterator[AgentEvent]:
+            nonlocal error
             yield AgentEvent(
                 type=RUN_START,
                 data={
                     "trace_id": trace.trace_id,
                     "session_id": session_id,
+                    "run_id": rid,
                 },
             )
-            async for event in body:
+            async for event in body_fn(
+                rid,
+                tok,
+            ):
                 if event.type == DONE:
+                    if rid is not None:
+                        await self._complete_run(
+                            rid,
+                            content=event.data.get("content", ""),
+                            steps=event.data.get("steps", 0),
+                            truncated=event.data.get("truncated", False),
+                            trace=trace,
+                        )
                     event.data.update(
+                        run_id=rid,
                         trace_id=trace.trace_id,
                         usage=dict(trace.usage),
                         duration_ms=round((time.time() - trace.start) * 1000, 1),
                     )
                     trace.output = event.data.get("content")
                 elif event.type == APPROVAL_REQUIRED:
+                    event.data["run_id"] = rid
                     event.data["trace_id"] = trace.trace_id
                     trace.attributes["status"] = RunStatus.WAITING_APPROVAL.value
                 elif event.type == "error":
                     error = event.data.get("message")
                 yield event
+
+        try:
+            if resume_input is not None and run_id is not None:
+                async with self.run_controller.resume_and_acquire(
+                    run_id,
+                    resume_input,
+                    trace=trace,
+                ) as (_, tok):
+                    async for ev in _consume(
+                        run_id,
+                        tok,
+                    ):
+                        yield ev
+            elif create_run:
+                state = await self.memory.load(
+                    session_id,
+                    user_id,
+                )
+                if state.status == RunStatus.WAITING_APPROVAL:
+                    error = "approval_pending"
+                    yield AgentEvent(
+                        type=RUN_START,
+                        data={
+                            "trace_id": trace.trace_id,
+                            "session_id": session_id,
+                            "run_id": None,
+                        },
+                    )
+                    yield error_event(
+                        "approval_pending",
+                        "该会话有待审批的高危操作，请先批准或拒绝后再继续对话",
+                        pending_tools=self._pending_tools_payload(state),
+                    )
+                    return
+                rec = await self.run_lifecycle.create_run(
+                    session_id,
+                    deadline_at=deadline_at,
+                    trace=trace,
+                )
+                active_run_id = rec.run_id
+                async with self.run_controller.acquire(
+                    rec.run_id,
+                    trace=trace,
+                ) as tok:
+                    async for ev in _consume(
+                        rec.run_id,
+                        tok,
+                    ):
+                        yield ev
+            else:
+                async for ev in _consume(
+                    None,
+                    None,
+                ):
+                    yield ev
         except InvalidSessionId as exc:
             error = str(exc)
             yield error_event(
                 "invalid_session_id",
                 str(exc),
             )
+        except RunAlreadyActiveError as exc:
+            error = str(exc)
+            yield error_event(
+                "run_busy",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+            )
+        except WaitMismatchError as exc:
+            error = str(exc)
+            yield error_event(
+                "wait_mismatch",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+            )
+        except RunCancelledError as exc:
+            error = str(exc)
+            yield error_event(
+                "run_cancelled",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+            )
+        except RunDeadlineExceededError as exc:
+            error = str(exc)
+            yield error_event(
+                "run_deadline_exceeded",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+            )
         except LLMError as exc:
             error = str(exc)
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code="llm_error",
+                    message=str(exc),
+                    trace=trace,
+                )
             logger.error("模型调用失败: %s", exc)
             yield error_event(
                 "llm_error",
                 f"模型服务暂时不可用：{exc}",
+                run_id=active_run_id,
                 trace_id=trace.trace_id,
             )
         except Exception as exc:
-            # 任何未知异常都转换成事件吐出，绝不让服务崩溃
             error = f"{type(exc).__name__}: {exc}"
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code="internal_error",
+                    message=error,
+                    trace=trace,
+                )
             logger.exception("Agent 运行异常")
             yield error_event(
                 "internal_error",
                 error,
+                run_id=active_run_id,
                 trace_id=trace.trace_id,
             )
         finally:
@@ -380,6 +627,9 @@ class Agent:
         session_id: str,
         user_id: str,
         text: str,
+        *,
+        run_id: str | None = None,
+        token: CancellationToken | None = None,
     ) -> AsyncIterator[AgentEvent]:
         state = await self.memory.load(
             session_id,
@@ -407,6 +657,8 @@ class Agent:
             start_step=1,
             guard=LoopGuard(),
             query=text,
+            run_id=run_id,
+            token=token,
         ):
             yield event
 
@@ -416,6 +668,9 @@ class Agent:
         user_id: str,
         approve: bool | None,
         decisions: dict[str, bool] | None,
+        *,
+        run_id: str | None = None,
+        token: CancellationToken | None = None,
     ) -> AsyncIterator[AgentEvent]:
         state = await self.memory.load(
             session_id,
@@ -465,6 +720,15 @@ class Agent:
         guard = LoopGuard(seen=pending.seen_signatures)
         state.status = RunStatus.IDLE
         state.pending = None
+        if run_id is not None:
+            await self.run_controller.update_checkpoint(
+                run_id,
+                {
+                    "step": pending.step,
+                    "stage": "resume_tools",
+                },
+                token=token,
+            )
         with span(
             "step",
             f"step-{pending.step}-resume",
@@ -491,6 +755,8 @@ class Agent:
             start_step=pending.step + 1,
             guard=guard,
             query=query,
+            run_id=run_id,
+            token=token,
         ):
             yield event
             
@@ -503,10 +769,23 @@ class Agent:
         start_step: int,
         guard: LoopGuard,
         query: str,
+        run_id: str | None = None,
+        token: CancellationToken | None = None,
     ) -> AsyncIterator[AgentEvent]:
         tools = self.executor.openai_schemas()
         step = start_step - 1
         for step in range(start_step, self.max_steps + 1):
+
+            if run_id is not None:
+                await self.run_controller.update_checkpoint(
+                    run_id,
+                    {
+                        "step": step,
+                        "stage": "llm",
+                    },
+                    token=token,
+                )
+
             with span(
                 "step",
                 f"step-{step}",
@@ -567,12 +846,26 @@ class Agent:
                         seen_signatures=sorted(guard.seen),
                     )
                     await self.memory.commit(state)
+                    pending_tools = self._pending_tools_payload(state)
+                    wait_id: str | None = None
+                    if run_id is not None:
+                        wait = WaitRecord.from_pending_approval(
+                            state.pending,
+                            pending_tools=pending_tools,
+                        )
+                        await self.run_wait.suspend(
+                            run_id,
+                            wait,
+                            trace=current_trace(),
+                        )
+                        wait_id = wait.wait_id
                     yield AgentEvent(
                         type=APPROVAL_REQUIRED,
                         data={
                             "step": step,
-                            "pending_tools": self._pending_tools_payload(state),
+                            "pending_tools": pending_tools,
                             "content": assistant.content or "",
+                            "wait_id": wait_id,
                         },
                     )
                     return
@@ -638,10 +931,45 @@ class Agent:
         decisions: dict[str, bool] | None = None,
         user_id: str = "default",
     ) -> AsyncIterator[AgentEvent]:
-        """对挂起的高危工具做出审批决定并继续执行。
-
-        approve=True/False 表示全部批准/拒绝；decisions 可按 tool_call_id 单独指定（优先级更高）。
-        """
+        """V1.0 兼容入口：按 session_id 对挂起的高危工具审批恢复，并同步推进对应 RunRecord。"""
+        waiting_run_id: str | None = None
+        resume_input: ResumeInput | None = None
+        if session_id not in self._running:
+            try:
+                state = await self.memory.load(
+                    session_id,
+                    user_id,
+                )
+            except InvalidSessionId:
+                state = None
+            if (
+                state is not None
+                and state.status == RunStatus.WAITING_APPROVAL
+                and state.pending is not None
+            ):
+                raw_decisions = decisions or {}
+                if approve is not None or all(
+                    cid in raw_decisions for cid in state.pending.tool_call_ids
+                ):
+                    waiting_run_id = await self._find_waiting_run_id(session_id)
+                    if waiting_run_id is not None:
+                        rec = await self.run_store.load(waiting_run_id)
+                        wait = get_pending_wait(rec) if rec is not None else None
+                        if wait is not None and wait.kind is WaitKind.APPROVAL:
+                            resolved = {
+                                cid: bool(
+                                    raw_decisions.get(
+                                        cid,
+                                        bool(approve),
+                                    )
+                                )
+                                for cid in state.pending.tool_call_ids
+                            }
+                            resume_input = ResumeInput(
+                                wait_id=wait.wait_id,
+                                kind=WaitKind.APPROVAL,
+                                payload={"decisions": resolved},
+                            )
         async for event in self._guarded_run(
             name="agent.resume",
             session_id=session_id,
@@ -650,11 +978,99 @@ class Agent:
                 "approve": approve,
                 "decisions": decisions,
             },
-            body=self._resume_body(
+            run_id=waiting_run_id if resume_input is not None else None,
+            resume_input=resume_input,
+            body_fn=lambda rid, tok: self._resume_body(
                 session_id,
                 user_id,
                 approve,
                 decisions,
+                run_id=rid,
+                token=tok,
+            ),
+        ):
+            yield event
+
+    async def resume_run(
+        self,
+        run_id: str,
+        *,
+        approve: bool | None = None,
+        decisions: dict[str, bool] | None = None,
+        user_id: str = "default",
+    ) -> AsyncIterator[AgentEvent]:
+        """V2.0 入口：按 run_id 跨重启恢复挂起中的审批运行并绑定同一 run_id。"""
+        if self.run_controller.is_active(run_id):
+            yield error_event(
+                "run_busy",
+                f"运行 {run_id} 正在恢复或执行中，请勿重复提交",
+                run_id=run_id,
+            )
+            return
+        record = await self.run_store.load(run_id)
+        if record is None:
+            yield error_event(
+                "run_not_found",
+                f"未找到运行记录: {run_id}",
+                run_id=run_id,
+            )
+            return
+        wait = get_pending_wait(record)
+        if record.phase is not RunPhase.WAITING or wait is None:
+            yield error_event(
+                "wait_mismatch",
+                f"运行 {run_id} 当前处于 {record.phase.value}，无法唤醒",
+                run_id=run_id,
+            )
+            return
+        if wait.kind is not WaitKind.APPROVAL:
+            yield error_event(
+                "wait_mismatch",
+                f"当前引擎入口仅支持恢复 APPROVAL 等待，实际为 {wait.kind.value}",
+                run_id=run_id,
+            )
+            return
+        expected_ids = wait.payload["tool_call_ids"]
+        raw_decisions = decisions or {}
+        if approve is None and not all(cid in raw_decisions for cid in expected_ids):
+            yield error_event(
+                "decision_required",
+                "请为每个待审批操作给出批准/拒绝决定",
+                run_id=run_id,
+            )
+            return
+        resolved = {
+            cid: bool(
+                raw_decisions.get(
+                    cid,
+                    bool(approve),
+                )
+            )
+            for cid in expected_ids
+        }
+        resume_input = ResumeInput(
+            wait_id=wait.wait_id,
+            kind=WaitKind.APPROVAL,
+            payload={"decisions": resolved},
+        )
+        async for event in self._guarded_run(
+            name="agent.resume",
+            session_id=record.session_id,
+            user_id=user_id,
+            trace_input={
+                "run_id": run_id,
+                "approve": approve,
+                "decisions": resolved,
+            },
+            run_id=run_id,
+            resume_input=resume_input,
+            body_fn=lambda rid, tok: self._resume_body(
+                record.session_id,
+                user_id,
+                approve,
+                resolved,
+                run_id=rid,
+                token=tok,
             ),
         ):
             yield event
@@ -672,12 +1088,18 @@ async def collect(events: AsyncIterator[AgentEvent]) -> dict[str, Any]:
         "trace_id": None,
         "steps": 0,
         "usage": {},
+        "trace_id": None,
+        "run_id": None,
+        "wait_id": None,
+        "steps": 0,
+        "usage": {},
     }
     parts: list[str] = []
     async for ev in events:
         data = ev.data
         if ev.type == RUN_START:
             result["trace_id"] = data.get("trace_id")
+            result["run_id"] = data.get("run_id")
         elif ev.type == CONTENT_DELTA:
             parts.append(data["delta"])
         elif ev.type == TOOL_CALL_START:
@@ -695,6 +1117,7 @@ async def collect(events: AsyncIterator[AgentEvent]) -> dict[str, Any]:
             result.update(
                 status="waiting_approval",
                 pending_tools=data["pending_tools"],
+                wait_id=data.get("wait_id"),
             )
         elif ev.type == DONE:
             result.update(

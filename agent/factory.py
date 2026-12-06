@@ -4,6 +4,7 @@ from __future__ import annotations
 from agent.config import Config
 from agent.engine.core import Agent
 from agent.llm.provider import AsyncLLM, LLMClient
+from agent.run_store import JsonFileRunStore, RunStore
 from agent.memory import (
     ContextWindowBuilder,
     JsonFileSessionStore,
@@ -44,6 +45,7 @@ def build_agent(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     background_summary: bool = True,
     fault_injector: FaultInjector | None = None,
+    run_store: RunStore | None = None,
 ) -> Agent:
     """按配置组装完整 Agent；所有外部依赖均支持通过关键字参数替换为测试替身。"""
     llm = llm or AsyncLLM(config)
@@ -81,4 +83,5 @@ def build_agent(
         max_input_chars=config.max_input_chars,
         tracer=tracer,
         workspace_dir=config.workspace_dir,
+        run_store=run_store or JsonFileRunStore(config.runs_dir),
     )

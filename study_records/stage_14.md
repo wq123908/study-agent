@@ -1,6 +1,6 @@
 # 阶段 14 学习记录
 
-阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **🔄 进行中（14.1～14.4 已验收通过，下次接续 14.5 生命周期联验）**。
+阶段主题为 **运行生命周期与持久恢复**。文档创建于 2026-12-01，当前状态为 **✅ 已全部完成（14.1～14.5 全部验收通过，下一步进入阶段 15 工具结果与执行策略）**。
 
 ## 目标与全局位置
 
@@ -27,8 +27,8 @@
 | 14.1 | 运行状态存储 | ✅ 已完成 | `59b00e5` |
 | 14.2 | 状态转移与事件关联 | ✅ 已完成 | `927dce1` |
 | 14.3 | 通用挂起与唤醒 | ✅ 已完成 | `05b5832` |
-| 14.4 | 取消、截止和并发控制 | ✅ 已完成 | `study(stage-14.4)` |
-| 14.5 | 生命周期联验 | ⏳ 待开始 | 待提交 |
+| 14.4 | 取消、截止和并发控制 | ✅ 已完成 | `526869b` |
+| 14.5 | 生命周期联验 | ✅ 已完成 | `study(stage-14.5)` |
 
 ---
 
@@ -161,7 +161,32 @@
 | 下一步 | 进入 14.5 生命周期联验（接入 `agent/engine/core.py` 执行入口，跑通新建→挂起→跨进程/新实例重启→恢复→终态 + 补齐阶段 14 单元测试套件 + 全量回归与离线评测） |
 | 提交号与学习时长 | `study(stage-14.4)`；2026-12-06 `14:51 ~ 15:27`（36 分钟） |
 
+---
+
+## 14.5 生命周期联验
+
+### 目标与模块
+
+- **配置与组装接入（`agent/config.py` + `agent/factory.py`）**：新增 `Config.runs_dir = data_dir / "runs"`，`build_agent()` 增加可选 `run_store` 参数并默认注入 `JsonFileRunStore(config.runs_dir)`。
+- **引擎主循环接线（`agent/engine/core.py`）**：
+  - `Agent.__init__` 装配 `run_store` / `run_lifecycle` / `run_wait` / `run_controller` 四件套；
+  - 新增运行级公开接口：`get_run()`、`list_runs()`、`cancel_run()`（等待中取消同步解锁 `SessionState`）、`resume_run()`（按 `run_id` 跨重启唤醒同一运行）；
+  - `_guarded_run()` 统一接管 `acquire()` / `resume_and_acquire()`、多 `Trace` 双向绑定、异常/超时终态落盘；`_run_loop()` 每步推进更新检查点并在高危审批处同步 `RunWaitManager.suspend()`；`collect()` 透传 `run_id` / `wait_id` 且 100% 兼容 V1.0 旧接口。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 14.5 全部验收通过（阶段 14 圆满收官） |
+| 实际改动文件 | `agent/config.py`（补 `runs_dir`）、`agent/factory.py`（默认注入 `JsonFileRunStore`）、`agent/engine/core.py`（接入四件套、`_guarded_run`/`_run_loop` 检查点与挂起恢复、`get_run`/`list_runs`/`cancel_run`/`resume_run`、`collect` 透传） |
+| 实际命令与输出 | 第 1 步：`wired_ok: True`、`query_and_cancel_ok: True`<br>第 2 步跨重启联验：`1_pause_ok: True`、`2_restart_resume_ok: True`、`3_run_final_ok: True`、`4_deadline_ok: True`<br>`py -m pytest -q` → **`78 passed in 1.34s`**（再次复核 `78 passed in 2.83s`）<br>`py -m eval.run_eval` → **12/12 全部 `PASSED`**（轨迹召回 `100.0%`、幻觉率 `0.0%`、忠实度 `5.00/5.0`、自愈 `100.0%`） |
+| 问题与修复 | ① `_chat_body`/`_resume_body`/`_run_loop` 签名与 `collect()` 漏补 4 处参数透传导致 `TypeError`；② `_complete_run` 误用 `output=` 触发阶段 13 `TaskResult(extra="forbid")` 拦截，改为真实字段 `text` 与 `data`；③ `_resume_body` 的 `with span` 内误贴 `_run_loop` 盖掉 `_execute_calls`。逐一修完后全部全绿。 |
+| 掌握情况 | 已掌握新运行生命周期模型无痛接入既有 ReAct 引擎、跨实例重启按 `run_id` 恢复并串联多条 `Trace`、并发重复恢复互斥、取消联动解锁旧会话状态与 100% V1.0 向后兼容验证 |
+| 遗留可选增强 | 阶段 14 永久单测文件 `tests/test_run_lifecycle.py` 方案已就绪，可按需在下次或阶段 15 开始前补入仓库 |
+| 下一步 | 进入 **阶段 15：工具结果与执行策略（15.1 结构化工具结果）** |
+| 提交号与学习时长 | `study(stage-14.5)`；2026-12-06 `15:28 ~ 16:03`（35 分钟） |
+
 ## 交给下一次会话
 
-- **14.1（`59b00e5`）、14.2（`927dce1`）、14.3（`05b5832`）与 14.4（`study(stage-14.4)`）已全部验收并推送**，全量 78 项测试通过。
-- 下次直接进入 **14.5 生命周期联验（阶段 14 收官）**：把 `RunStore` / `RunLifecycle` / `RunWaitManager` / `RunController` 接入 `agent/engine/core.py` 原执行入口（100% 保留 V1.0 旧调用行为），离线跑通 新建→挂起→重启→恢复→终态，并补齐阶段 14 自动化单测与全量回归。
+- **阶段 14（14.1 `59b00e5` ～ 14.5 `study(stage-14.5)`）已全部验收并推送**，既有 78 项单测与 12 条离线黄金评测全部 100% 通过。
+- 下次打开后直接进入 **阶段 15（15.1 结构化工具结果）**（如需先落盘 `tests/test_run_lifecycle.py` 把测试基线扩到 85 passed，也可 2 分钟先补上再进 15.1）。
