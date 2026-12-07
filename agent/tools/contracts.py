@@ -195,7 +195,7 @@ def validate_tool_output(
 
 @dataclass
 class ToolResult:
-    """工具执行结果：完整保留 V1.0 字段，并扩展三态状态、结构化数据与错误分类。"""
+    """工具执行结果：完整保留 V1.0 字段，并扩展三态状态、结构化数据、错误分类与回执信息。"""
 
     tool_call_id: str
     name: str
@@ -207,6 +207,9 @@ class ToolResult:
     data: Any = None
     error: ToolErrorDetail | None = None
     needs_verification: bool = False
+    action_key: str | None = None
+    replayed: bool = False
+    supports_idempotency: bool | None = None
 
     def __post_init__(self) -> None:
         if self.status is None:
@@ -244,6 +247,9 @@ class ToolResult:
             "error": self.error.model_dump(mode="json") if self.error else None,
             "needs_verification": self.needs_verification,
             "duration_ms": self.duration_ms,
+            "action_key": self.action_key,
+            "replayed": self.replayed,
+            "supports_idempotency": self.supports_idempotency,
         }
 
     def to_task_result(

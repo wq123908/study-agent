@@ -83,6 +83,10 @@ class Config:
     @property
     def runs_dir(self) -> Path:
         return self.data_dir / "runs"
+
+    @property
+    def receipts_dir(self) -> Path:
+        return self.data_dir / "receipts"
         
     @property
     def workspace_dir(self) -> Path:

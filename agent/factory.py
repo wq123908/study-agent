@@ -21,6 +21,8 @@ from agent.observability.tracer import (
     Tracer,
 )
 from agent.tools import (
+    ActionReceiptStore,
+    JsonFileActionReceiptStore,
     ToolExecutor,
     ToolRegistry,
     default_registry,
@@ -54,8 +56,9 @@ def build_agent(
     llm_purpose: DataPurpose = DataPurpose.GENERATION,
     retry_policy: RetryPolicy | None = None,
     default_budget: RunBudget | None = None,
+    receipt_store: ActionReceiptStore | None = None,
 ) -> Agent:
-    """按配置组装完整 Agent；所有外部依赖与安全/执行策略均支持统一注入。"""
+    """按配置组装完整 Agent；所有外部依赖与安全/执行/回执策略均支持统一注入。"""
     if llm is None:
         llm = AsyncLLM(
             config,
@@ -95,6 +98,11 @@ def build_agent(
         policy=policy,
         data_policy=data_policy,
         retry_policy=retry_policy,
+        receipt_store=(
+            receipt_store
+            if receipt_store is not None
+            else JsonFileActionReceiptStore(config.receipts_dir)
+        ),
     )
     tracer = Tracer(
         exporters

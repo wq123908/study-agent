@@ -1,6 +1,6 @@
 # 阶段 15 学习记录
 
-阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.4 已验收通过，下一步进入 15.5 动作回执与防重）**。
+阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.5 已验收通过，下一步进入 15.6 工具策略联验收官）**。
 
 ## 目标与全局位置
 
@@ -25,8 +25,8 @@
 | 15.1 | 结构化工具结果 | ✅ 已完成 | `b3f2ce8` |
 | 15.2 | 执行上下文与授权 | ✅ 已完成 | `f5d1237` |
 | 15.3 | 数据发送策略 | ✅ 已完成 | `9dee0bc` |
-| 15.4 | 重试、预算和中断 | ✅ 已完成 | `study(stage-15.4)` |
-| 15.5 | 动作回执与防重 | ⏳ 待开始 | 待提交 |
+| 15.4 | 重试、预算和中断 | ✅ 已完成 | `1dc8b07` |
+| 15.5 | 动作回执与防重 | ✅ 已完成 | `study(stage-15.5)` |
 | 15.6 | 工具策略联验 | ⏳ 待开始 | 待提交 |
 
 ---
@@ -162,10 +162,40 @@
 | 问题与修复 | ① 修复两处隐性循环依赖：`run_control/run_wait/run_lifecycle` 中的 `AgentEvent`（代修）与 `execution_policy` 中的 `RiskLevel`（用户自修）；② 首次联验时 `core.py` 的 `except BudgetExceededError`/`LoopTrippedError` 贴在 `except Exception` 之后被兜底吞掉；③ 首次回归时 `_execute_calls` 后半段 `TOOL_CALL_RESULT` 回填循环在局部替换时丢失（应用户要求代修②③，后续交付统一给出完整函数体避免半函数替换）。 |
 | 掌握情况 | 已掌握只读有限指数退避（释放并发槽后再退避）、副作用禁重试与 `UNKNOWN` 语义、`RunDeadlineExceededError` 继承 `TimeoutError` 的异常捕获顺序、执行中/退避中毫秒级取消，以及 Token/调用次数预算与 `LoopGuard` 失败终态闭环 |
 | 下一步 | 进入 15.5 动作回执与防重（稳定 `action_key`、回执存储与写入中断恢复对账） |
-| 提交号与学习时长 | `study(stage-15.4)`；2026-12-07 `21:30 ~ 22:32`（62 分钟） |
+| 提交号与学习时长 | `1dc8b07`；2026-12-07 `21:30 ~ 22:32`（62 分钟） |
+
+---
+
+## 15.5 动作回执与防重
+
+### 原理与模块设计
+
+- **新增 `agent/tools/receipts.py`（纯标准库底层模块，零循环依赖）**：
+  - `ActionReceiptStatus` 四态生命周期：`PENDING`（写前预占 Write-Ahead Intent）/ `SUCCEEDED` / `FAILED` / `UNKNOWN`（待核对）；
+  - `validate_action_key()`（防路径穿越）、`compute_args_digest()`（规范化 JSON + `allow_nan=False` 的 SHA-256 摘要）、`build_action_key()`（按 `tenant_id`、`run_id or session_id`、`tool_name`、`args_digest` 及可选 `tool_call_id` 生成确定性 `act_<32位hex>`，跨重启与 dict 键序稳定一致）；
+  - `ActionReceipt`（记录 `supports_idempotency`、`external_id`、`reconciled`、`reconcile_note`、`needs_verification`、`attempts` 及版本号校验）与 `ActionKeyConflictError`（同 `action_key` 异参拦截）；
+  - `ActionReceiptStore` 协议、`InMemoryActionReceiptStore`、`JsonFileActionReceiptStore`（`asyncio.Lock` + `mkstemp`/`fsync`/`os.replace` 原子落盘，支持 `claim()` 原子预占与 `list_by_run()`）；
+  - `ReconcileResult`、`ActionReconciler` 与 `reconcile_receipt()`（兼容同步/异步外部核对器，原子推进回执状态）。
+- **主链路 6 文件接线（无需改动 `agent/engine/core.py`）**：
+  - `agent/tools/base.py`：`ToolContext` 增加 `action_key`；`ToolSpec` / `ToolRegistry.tool()` / `ToolRegistry.add()` 增加 `supports_idempotency` 与 `reconciler`。
+  - `agent/tools/contracts.py`：`ToolResult` 与 `to_record()` 增加 `action_key`、`replayed`、`supports_idempotency`。
+  - `agent/tools/executor.py`：仅对副作用工具（`WRITE`/`HIGH_RISK`）且启用 `receipt_store` 时生效；写前 `token.check()` 再 `claim()`；用 `dataclasses.replace()` 隔离并发批次中各工具的 `action_key`；`_resolve_existing_receipt()` 实现 `SUCCEEDED` 直接回放、`PENDING/UNKNOWN` 自动对账、无核对器拒盲重、对账确认 `FAILED` 按 `supports_idempotency` 决定是否安全重跑；在途 `RunCancelledError`/`RunDeadlineExceededError` 先落 `UNKNOWN(interrupted)` 再重抛；单出口 `_persist_receipt()` 统一落盘（超时与临时网络故障均落 `UNKNOWN`）。
+  - `agent/tools/__init__.py`、`agent/config.py`（`receipts_dir`）、`agent/factory.py`（`build_agent()` 默认注入 `JsonFileActionReceiptStore(config.receipts_dir)`，支持外部替换）。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 15.5 全部验收通过 |
+| 实际改动文件 | `agent/tools/receipts.py`（用户手写核心回执与对账模块）、`agent/config.py`、`agent/tools/base.py`、`agent/tools/contracts.py`、`agent/tools/__init__.py`、`agent/tools/executor.py`、`agent/factory.py`（应用户要求代接 6 文件胶水接线） |
+| 实际命令与输出 | 第 1 步：`1_key_stable: True`、`2_claim_and_conflict: True`、`3_json_restart_reconcile: True`、`4_invalid_key_blocked: True`<br>第 2 步 5 项联验：`1_timeout_reconcile_once: True`、`2_idempotency_gate: True`、`3_no_reconciler_guard: True`、`4_cancel_then_reconcile: True`、`5_conflict_and_agent: True`<br>`py -m pytest -q` → **`78 passed in 1.44s`**<br>`py -m eval.run_eval` → **12/12 全部 `PASSED`**（轨迹召回 `100.0%`、幻觉率 `0.0%`、忠实度 `5.00/5.0`、自愈 `100.0%`、P95 `108.2 ms`） |
+| 问题与修复 | 无代码缺陷，第 1 步与第 2 步均一次全绿；`22:40–23:25` 休息间隔未计入时长 |
+| 掌握情况 | 已掌握写前预占（Write-Ahead Intent）、确定性 `action_key` 与 `args_digest` 防篡改、并发批次隔离 `ToolContext.action_key`、超时/取消中断后跨重启对账收敛为一次可见写入，以及外部幂等能力 `supports_idempotency` 的显式门禁表达 |
+| 下一步 | 进入 15.6 工具策略联验（补齐阶段 15 综合回归测试套件并验收全阶段收官） |
+| 提交号与学习时长 | `study(stage-15.5)`；2026-12-07 `22:34 ~ 22:40` + `23:25 ~ 23:27`（8 分钟，`22:40–23:25` 间隔未计入） |
 
 ## 交给下一次会话
 
-- **15.1（`b3f2ce8`）、15.2（`f5d1237`）、15.3（`9dee0bc`）与 15.4（`study(stage-15.4)`）已全部验收并推送**，全量 78 项测试与 12 条离线回放通过。
-- 下次直接进入 **15.5 动作回执与防重**：为副作用动作保存稳定 `action_key`、执行回执与对账核对逻辑，确保写入成功后中断再恢复保持一次可见写入。
+- **15.1（`b3f2ce8`）、15.2（`f5d1237`）、15.3（`9dee0bc`）、15.4（`1dc8b07`）与 15.5（`study(stage-15.5)`）已全部验收并推送**，全量 78 项测试与 12 条离线回放通过。
+- 下次直接进入 **15.6 工具策略联验**：用异常参数、异常输出、超时/`UNKNOWN`、直接越权与撤权恢复、外发脱敏拦截、重试/预算/死循环终态、幂等回执与中断对账覆盖全路径，沉淀 `tests/` 自动化测试并收官阶段 15。
 - 讲解复盘偏好：按 **“① 单独抽出模块原貌 → ② 本节作用（前后对比） → ③ 逐文件具体改动”** 三段式结构复盘；代码交付一次给完整模块/完整函数（不给半个函数片段）。

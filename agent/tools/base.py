@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, create_model
 
 if TYPE_CHECKING:
     from agent.memory.long_term import LongTermMemory
+    from agent.tools.receipts import ActionReconciler
 
 
 def _to_frozenset(items: Iterable[str] | None) -> frozenset[str]:
@@ -43,6 +44,7 @@ class ToolContext:
     roles: frozenset[str] = field(default_factory=frozenset)
     permissions: frozenset[str] = field(default_factory=frozenset)
     invocation_source: str = "direct"
+    action_key: str | None = None
 
     def __post_init__(self) -> None:
         self.roles = _to_frozenset(self.roles)
@@ -65,6 +67,8 @@ class ToolSpec:
     output_model: type[BaseModel] | None = None  # 可选输出契约模型，执行后强制校验
     required_roles: frozenset[str] = field(default_factory=frozenset)
     required_permissions: frozenset[str] = field(default_factory=frozenset)
+    supports_idempotency: bool = False           # 外部服务是否支持按 action_key 幂等重放
+    reconciler: "ActionReconciler | None" = None # 状态未知/中断恢复时的外部结果核对器
 
     @property
     def is_async(self) -> bool:
@@ -105,6 +109,8 @@ class ToolRegistry:
         output_model: type[BaseModel] | None = None,
         required_roles: Iterable[str] | None = None,
         required_permissions: Iterable[str] | None = None,
+        supports_idempotency: bool = False,
+        reconciler: "ActionReconciler | None" = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             self.add(
@@ -116,6 +122,8 @@ class ToolRegistry:
                 output_model=output_model,
                 required_roles=required_roles,
                 required_permissions=required_permissions,
+                supports_idempotency=supports_idempotency,
+                reconciler=reconciler,
             )
             return func
 
@@ -131,6 +139,8 @@ class ToolRegistry:
         output_model: type[BaseModel] | None = None,
         required_roles: Iterable[str] | None = None,
         required_permissions: Iterable[str] | None = None,
+        supports_idempotency: bool = False,
+        reconciler: "ActionReconciler | None" = None,
     ) -> ToolSpec:
         tool_name = name or func.__name__
         if tool_name in self._tools:
@@ -179,6 +189,8 @@ class ToolRegistry:
             output_model=output_model,
             required_roles=_to_frozenset(required_roles),
             required_permissions=_to_frozenset(required_permissions),
+            supports_idempotency=supports_idempotency,
+            reconciler=reconciler,
         )
         self._tools[tool_name] = spec
         return spec

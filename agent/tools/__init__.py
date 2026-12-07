@@ -1,4 +1,4 @@
-"""声明式安全工具包：统一导出注册表、执行器、结构化结果契约与默认工具集。"""
+"""声明式安全工具包：统一导出注册表、执行器、结构化结果契约、回执防重与默认工具集。"""
 from agent.tools.base import (
     RiskLevel,
     ToolContext,
@@ -25,6 +25,24 @@ from agent.tools.policy import (
     RuleBasedToolPolicy,
     ToolPolicy,
 )
+from agent.tools.receipts import (
+    ActionKeyConflictError,
+    ActionReceipt,
+    ActionReceiptCorruptedError,
+    ActionReceiptError,
+    ActionReceiptStatus,
+    ActionReceiptStore,
+    ActionReconciler,
+    InMemoryActionReceiptStore,
+    InvalidActionKeyError,
+    JsonFileActionReceiptStore,
+    ReconcileResult,
+    build_action_key,
+    compute_args_digest,
+    reconcile_receipt,
+    validate_action_key,
+)
+
 
 def default_registry() -> ToolRegistry:
     """创建一个已注册全部内置工具的注册表。"""
@@ -51,4 +69,19 @@ __all__ = [
     "ToolPolicy",
     "AllowAllToolPolicy",
     "RuleBasedToolPolicy",
+    "ActionKeyConflictError",
+    "ActionReceipt",
+    "ActionReceiptCorruptedError",
+    "ActionReceiptError",
+    "ActionReceiptStatus",
+    "ActionReceiptStore",
+    "ActionReconciler",
+    "InMemoryActionReceiptStore",
+    "InvalidActionKeyError",
+    "JsonFileActionReceiptStore",
+    "ReconcileResult",
+    "build_action_key",
+    "compute_args_digest",
+    "reconcile_receipt",
+    "validate_action_key",
 ]
