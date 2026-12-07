@@ -1,5 +1,4 @@
-"""工具子包（将在 9.4 导出完整注册表与并发执行器）。""" 
-"""声明式安全工具包：统一导出注册表、执行器、风险分级与默认工具集。"""
+"""声明式安全工具包：统一导出注册表、执行器、结构化结果契约与默认工具集。"""
 from agent.tools.base import (
     RiskLevel,
     ToolContext,
@@ -10,10 +9,16 @@ from agent.tools.builtin import (
     register_builtin_tools,
     safe_eval,
 )
-from agent.tools.executor import (
-    ToolExecutor,
+from agent.tools.contracts import (
+    ToolErrorCategory,
+    ToolErrorDetail,
+    ToolOutputEnvelope,
     ToolResult,
+    ToolResultStatus,
+    summarize_tool_results_for_task,
+    validate_tool_output,
 )
+from agent.tools.executor import ToolExecutor
 
 
 def default_registry() -> ToolRegistry:
@@ -28,6 +33,12 @@ __all__ = [
     "ToolSpec",
     "ToolExecutor",
     "ToolResult",
+    "ToolResultStatus",
+    "ToolErrorCategory",
+    "ToolErrorDetail",
+    "ToolOutputEnvelope",
+    "validate_tool_output",
+    "summarize_tool_results_for_task",
     "default_registry",
     "register_builtin_tools",
     "safe_eval",
