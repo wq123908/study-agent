@@ -1,6 +1,6 @@
 # 阶段 15 学习记录
 
-阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.5 已验收通过，下一步进入 15.6 工具策略联验收官）**。
+阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **✅ 已完成（15.1～15.6 全部验收通过，回归基线升级为 92 passed + 12/12 eval PASSED，下一步进入阶段 16.1 Agent 定义与配置版本）**。
 
 ## 目标与全局位置
 
@@ -26,8 +26,8 @@
 | 15.2 | 执行上下文与授权 | ✅ 已完成 | `f5d1237` |
 | 15.3 | 数据发送策略 | ✅ 已完成 | `9dee0bc` |
 | 15.4 | 重试、预算和中断 | ✅ 已完成 | `1dc8b07` |
-| 15.5 | 动作回执与防重 | ✅ 已完成 | `study(stage-15.5)` |
-| 15.6 | 工具策略联验 | ⏳ 待开始 | 待提交 |
+| 15.5 | 动作回执与防重 | ✅ 已完成 | `ae80430` |
+| 15.6 | 工具策略联验 | ✅ 已完成 | `study(stage-15.6)` |
 
 ---
 
@@ -192,10 +192,36 @@
 | 问题与修复 | 无代码缺陷，第 1 步与第 2 步均一次全绿；`22:40–23:25` 休息间隔未计入时长 |
 | 掌握情况 | 已掌握写前预占（Write-Ahead Intent）、确定性 `action_key` 与 `args_digest` 防篡改、并发批次隔离 `ToolContext.action_key`、超时/取消中断后跨重启对账收敛为一次可见写入，以及外部幂等能力 `supports_idempotency` 的显式门禁表达 |
 | 下一步 | 进入 15.6 工具策略联验（补齐阶段 15 综合回归测试套件并验收全阶段收官） |
-| 提交号与学习时长 | `study(stage-15.5)`；2026-12-07 `22:34 ~ 22:40` + `23:25 ~ 23:27`（8 分钟，`22:40–23:25` 间隔未计入） |
+| 提交号与学习时长 | `ae80430`；2026-12-07 `22:34 ~ 22:40` + `23:25 ~ 23:27`（8 分钟，`22:40–23:25` 间隔未计入） |
+
+---
+
+## 15.6 工具策略联验（阶段 15 收官）
+
+### 原理与测试覆盖
+
+- **新增 `tests/test_tool_policies.py`（14 项离线自动化测试）**，将 15.1–15.5 全部核心不变量固化进长期 `pytest` 回归基线（**78 → 92 passed**）：
+  - **15.1 结构化契约（3 项）**：`test_invalid_arguments_and_unknown_tool_contracts`、`test_output_contract_validation_and_nan_rejection`、`test_timeout_split_and_task_outcome_bridge`（验证 `sync_thread=True` 与 `TaskOutcome.NEEDS_VERIFICATION` 回传）。
+  - **15.2 双门禁授权（2 项）**：`test_visibility_and_direct_execution_share_policy`、`test_approval_resume_rechecks_revoked_permission`（验证审批挂起期间撤权后恢复仍被拦死且沙箱文件未创建）。
+  - **15.3 数据发送策略（3 项）**：`test_tool_egress_redacts_and_blocks_without_mutating_input`、`test_llm_egress_primary_fallback_and_engine_block`、`test_data_policy_evaluation_purpose_isolated`。
+  - **15.4 重试、预算和中断（3 项）**：`test_read_only_retries_transient_while_write_never_retries`、`test_cancel_interrupts_backoff_and_deadline_tightens_timeout`、`test_budgets_and_loop_trip_produce_explicit_failed_runs`（覆盖 Token / 工具调用 / LLM 调用三类预算与 `fail_on_loop_trip=True`）。
+  - **15.5 动作回执与防重（2 项）**：`test_write_timeout_cross_restart_reconcile_preserves_once_write`（含在途取消后对账收敛）、`test_idempotency_gate_missing_reconciler_and_key_conflict`。
+  - **15.6 综合证据闭环（1 项）**：`test_end_to_end_evidence_distinguishes_executed_rejected_and_unknown`（同一次 `Agent` 运行同时挂载 5 层策略，从调用计数、Trace Span、持久化回执与 `tool_results` 准确区分“已执行 / 已拒绝 / 待核对”，且被拒绝与只读调用不生成副作用回执）。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 15.6 全部验收通过，**阶段 15 全线收官** |
+| 实际改动文件 | `tests/test_tool_policies.py`（新增 14 项阶段 15 综合离线回归测试） |
+| 实际命令与输出 | `py -m pytest -q` → **`92 passed in 2.22s`**（原有 78 + 新增 14）<br>`py -m eval.run_eval` → **12/12 全部 `PASSED`**（轨迹召回 `100.0%`、幻觉率 `0.0%`、忠实度 `5.00/5.0`、自愈 `100.0%`、P95 `91.6 ms`） |
+| 问题与修复 | 无代码缺陷，14 项新增测试与 78 项既有测试、12 条离线回放一次全绿；另撤销了上次并发重试在 `agent/config.py` 留下的未提交重复 `receipts_dir` 属性 |
+| 掌握情况 | 已形成完整的企业级工具治理流水线与可追溯证据闭环，对非法入参/输出、读写超时分流、双门禁授权、四路外发脱敏/拦截、只读重试/预算/取消与副作用预占对账均具备自动化回归保障 |
+| 下一步 | 进入 **阶段 16.1 Agent 定义与配置版本** |
+| 提交号与学习时长 | `study(stage-15.6)`；2026-12-07 `23:39 ~ 23:41` + `23:51 ~ 23:53`（4 分钟，`23:41–23:51` 间隔未计入） |
 
 ## 交给下一次会话
 
-- **15.1（`b3f2ce8`）、15.2（`f5d1237`）、15.3（`9dee0bc`）、15.4（`1dc8b07`）与 15.5（`study(stage-15.5)`）已全部验收并推送**，全量 78 项测试与 12 条离线回放通过。
-- 下次直接进入 **15.6 工具策略联验**：用异常参数、异常输出、超时/`UNKNOWN`、直接越权与撤权恢复、外发脱敏拦截、重试/预算/死循环终态、幂等回执与中断对账覆盖全路径，沉淀 `tests/` 自动化测试并收官阶段 15。
+- **阶段 15（15.1 `b3f2ce8`、15.2 `f5d1237`、15.3 `9dee0bc`、15.4 `1dc8b07`、15.5 `ae80430`、15.6 `study(stage-15.6)`）已 100% 验收收官并推送**！全量回归基线升级为 **`92 passed`** + **`12/12 eval PASSED`**。
+- 下次直接进入 **阶段 16（Agent 定义、上下文与编排）→ 16.1 Agent 定义与配置版本**，沿用 `build_agent()` 注入能力，独立声明模型、工具、输入输出与策略，让两个不同 Agent 共用同一内核并保存配置版本。
 - 讲解复盘偏好：按 **“① 单独抽出模块原貌 → ② 本节作用（前后对比） → ③ 逐文件具体改动”** 三段式结构复盘；代码交付一次给完整模块/完整函数（不给半个函数片段）。
