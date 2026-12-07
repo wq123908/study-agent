@@ -1,6 +1,6 @@
 # 阶段 15 学习记录
 
-阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.3 已验收通过，下一步进入 15.4 重试、预算和中断）**。
+阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.4 已验收通过，下一步进入 15.5 动作回执与防重）**。
 
 ## 目标与全局位置
 
@@ -24,8 +24,8 @@
 | --- | --- | --- | --- |
 | 15.1 | 结构化工具结果 | ✅ 已完成 | `b3f2ce8` |
 | 15.2 | 执行上下文与授权 | ✅ 已完成 | `f5d1237` |
-| 15.3 | 数据发送策略 | ✅ 已完成 | `study(stage-15.3)` |
-| 15.4 | 重试、预算和中断 | ⏳ 待开始 | 待提交 |
+| 15.3 | 数据发送策略 | ✅ 已完成 | `9dee0bc` |
+| 15.4 | 重试、预算和中断 | ✅ 已完成 | `study(stage-15.4)` |
 | 15.5 | 动作回执与防重 | ⏳ 待开始 | 待提交 |
 | 15.6 | 工具策略联验 | ⏳ 待开始 | 待提交 |
 
@@ -131,10 +131,41 @@
 | 问题与修复 | 验收脚本初版将 `eval.run_eval.evaluate_case` 误写为 `run_case`，修正导入名后全部一次通过 |
 | 掌握情况 | 已掌握接收方/用途/字段/正则统一外发审查、递归深拷贝防污染、主备模型分流策略、在注入 `ToolContext` 前过滤工具参数以及通过 `PolicyEnforcingLLM` 让离线评测与真实模型共用同一发送规则 |
 | 下一步 | 进入 15.4 重试、预算和中断（只读工具重试 + LoopGuard + deadline + Token/调用预算 + 取消） |
-| 提交号与学习时长 | `study(stage-15.3)`；2026-12-07 `20:43 ~ 21:26`（43 分钟） |
+| 提交号与学习时长 | `9dee0bc`；2026-12-07 `20:43 ~ 21:26`（43 分钟） |
+
+---
+
+## 15.4 重试、预算和中断
+
+### 原理与模块设计
+
+- **新增 `agent/execution_policy.py`**：
+  - `TransientToolError`、`BudgetExceededError`（`code="budget_exceeded"`）、`LoopTrippedError`（`code="loop_guard_tripped"`）与 `is_transient_exception()`；
+  - `RetryPolicy`（默认 `max_retries=0`、`read_only_only=True`，100% 兼容 V1.0 与 `chaos_transient_timeout`）：提供 `should_retry()`、`backoff_seconds()` 指数退避，以及 `effective_timeout()` 联动运行 `deadline_at` 收紧单次工具超时；
+  - `sleep_with_cancel()`：退避期间监听 `CancellationToken.wait_cancelled()`，取消时毫秒级打断；
+  - `RunBudget`（`max_total_tokens`、`max_tool_calls`、`max_llm_calls` 全默认 `None`，`fail_on_loop_trip=False`）与 `BudgetTracker`（`consume_llm_call()`、`consume_tool_call()`、`add_usage()`、`snapshot()`）。
+- **切断两处运行时循环依赖**：
+  - `agent/run_control.py`、`agent/run_wait.py`、`agent/run_lifecycle.py`：`AgentEvent` 移入 `if TYPE_CHECKING:`（`phase_changed_event()` 内延迟导入）；
+  - `agent/execution_policy.py`：`RiskLevel` 移入 `if TYPE_CHECKING:` 并在 `should_retry()` 内延迟导入，消除 `execution_policy → tools/__init__ → tools/executor → execution_policy` 环路。
+- **主链路 3 文件接线**：
+  - `agent/tools/executor.py`：新增 `_await_with_cancel()` 并发等待工具协程与取消令牌；`ToolExecutor` 注入 `retry_policy`，`execute_one`/`execute_batch`/`_run` 透传 `token`；重试循环在**退出 `_semaphore` 后**执行 `sleep_with_cancel()` 避免占坑；`RunCancelledError`/`RunDeadlineExceededError`（后者继承 `TimeoutError`）优先重抛不被误判为工具超时；副作用工具（`WRITE`/`HIGH_RISK`）绝不自动重试，超时仍返回 `UNKNOWN` + `needs_verification=True`。
+  - `agent/engine/core.py`：`Agent` 支持 `default_budget` 与单次 `budget`（覆盖 `chat_stream`/`chat`/`resume`/`resume_run`）；`_call_llm` 与 `_execute_calls` 实时检查 `token` 并记账 `BudgetTracker`；检查点与 `DONE` 事件附带 `budget.snapshot()`；`guard.tripped` 按 `fail_on_loop_trip` 分流；`_guarded_run` 捕获 `BudgetExceededError` 与 `LoopTrippedError` 落盘 `RunPhase.FAILED` 并输出明确错误码。
+  - `agent/factory.py`：`build_agent()` 新增 `retry_policy` 与 `default_budget` 注入参数。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 15.4 全部验收通过 |
+| 实际改动文件 | `agent/execution_policy.py`（用户手写核心策略引擎）、`agent/run_control.py`、`agent/run_wait.py`、`agent/run_lifecycle.py`（切断 `AgentEvent` 循环依赖）、`agent/tools/executor.py`、`agent/engine/core.py`、`agent/factory.py` |
+| 实际命令与输出 | 第 1 步：`1_retry_policy: True`、`2_budget_tracker: True \| snap: {'tokens_used': 110, 'tool_calls_used': 2, 'llm_calls_used': 0, 'max_total_tokens': 100, 'max_tool_calls': 2, 'max_llm_calls': 3}`、`3_cancel_sleep: True`<br>第 2 步 5 项联验：`1_read_retry_ok: True`、`2_write_no_retry: True`、`3_cancel_backoff: True`、`4_budget_exceeded: True`、`5_loop_trip_fail: True`<br>`py -m pytest -q` → **`78 passed in 1.25s`**<br>`py -m eval.run_eval` → **12/12 全部 `PASSED`**（轨迹召回 `100.0%`、幻觉率 `0.0%`、忠实度 `5.00/5.0`、自愈 `100.0%`、P95 `93.0 ms`） |
+| 问题与修复 | ① 修复两处隐性循环依赖：`run_control/run_wait/run_lifecycle` 中的 `AgentEvent`（代修）与 `execution_policy` 中的 `RiskLevel`（用户自修）；② 首次联验时 `core.py` 的 `except BudgetExceededError`/`LoopTrippedError` 贴在 `except Exception` 之后被兜底吞掉；③ 首次回归时 `_execute_calls` 后半段 `TOOL_CALL_RESULT` 回填循环在局部替换时丢失（应用户要求代修②③，后续交付统一给出完整函数体避免半函数替换）。 |
+| 掌握情况 | 已掌握只读有限指数退避（释放并发槽后再退避）、副作用禁重试与 `UNKNOWN` 语义、`RunDeadlineExceededError` 继承 `TimeoutError` 的异常捕获顺序、执行中/退避中毫秒级取消，以及 Token/调用次数预算与 `LoopGuard` 失败终态闭环 |
+| 下一步 | 进入 15.5 动作回执与防重（稳定 `action_key`、回执存储与写入中断恢复对账） |
+| 提交号与学习时长 | `study(stage-15.4)`；2026-12-07 `21:30 ~ 22:32`（62 分钟） |
 
 ## 交给下一次会话
 
-- **15.1（`b3f2ce8`）、15.2（`f5d1237`）与 15.3（`study(stage-15.3)`）已全部验收并推送**，全量 78 项测试与 12 条离线回放通过。
-- 下次直接进入 **15.4 重试、预算和中断**：联动只读工具重试、`LoopGuard`、运行截止、Token/调用次数预算与取消信号，确保临时故障可有限恢复、重复无效调用和超预算有明确终态。
-- 讲解复盘偏好：按 **“① 单独抽出模块原貌 → ② 本节作用（前后对比） → ③ 逐文件具体改动”** 三段式结构复盘；代码交付一次给完整模块。
+- **15.1（`b3f2ce8`）、15.2（`f5d1237`）、15.3（`9dee0bc`）与 15.4（`study(stage-15.4)`）已全部验收并推送**，全量 78 项测试与 12 条离线回放通过。
+- 下次直接进入 **15.5 动作回执与防重**：为副作用动作保存稳定 `action_key`、执行回执与对账核对逻辑，确保写入成功后中断再恢复保持一次可见写入。
+- 讲解复盘偏好：按 **“① 单独抽出模块原貌 → ② 本节作用（前后对比） → ③ 逐文件具体改动”** 三段式结构复盘；代码交付一次给完整模块/完整函数（不给半个函数片段）。

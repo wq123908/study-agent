@@ -4,6 +4,7 @@ from __future__ import annotations
 from agent.config import Config
 from agent.data_policy import DataEgressPolicy, DataPurpose
 from agent.engine.core import Agent
+from agent.execution_policy import RetryPolicy, RunBudget
 from agent.llm.provider import AsyncLLM, LLMClient, PolicyEnforcingLLM
 from agent.run_store import JsonFileRunStore, RunStore
 from agent.memory import (
@@ -51,8 +52,10 @@ def build_agent(
     policy: ToolPolicy | None = None,
     data_policy: DataEgressPolicy | None = None,
     llm_purpose: DataPurpose = DataPurpose.GENERATION,
+    retry_policy: RetryPolicy | None = None,
+    default_budget: RunBudget | None = None,
 ) -> Agent:
-    """按配置组装完整 Agent；所有外部依赖与安全策略均支持统一注入。"""
+    """按配置组装完整 Agent；所有外部依赖与安全/执行策略均支持统一注入。"""
     if llm is None:
         llm = AsyncLLM(
             config,
@@ -91,6 +94,7 @@ def build_agent(
         fault_injector=fault_injector,
         policy=policy,
         data_policy=data_policy,
+        retry_policy=retry_policy,
     )
     tracer = Tracer(
         exporters
@@ -107,4 +111,5 @@ def build_agent(
         tracer=tracer,
         workspace_dir=config.workspace_dir,
         run_store=run_store or JsonFileRunStore(config.runs_dir),
+        default_budget=default_budget,
     )

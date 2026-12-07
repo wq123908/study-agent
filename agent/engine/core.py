@@ -18,8 +18,14 @@ from agent.engine.events import (
     TOOL_CALL_START,
     AgentEvent,
     error_event,
-)
+) 
 from agent.data_policy import DataPolicyViolationError
+from agent.execution_policy import (
+    BudgetExceededError,
+    BudgetTracker,
+    LoopTrippedError,
+    RunBudget,
+)
 from agent.engine.guardrails import LoopGuard, validate_user_input
 from agent.llm.provider import LLMClient, LLMError
 from agent.memory.manager import MemoryManager
@@ -84,6 +90,7 @@ class Agent:
         tracer: Tracer | None = None,
         workspace_dir: str | Path | None = None,
         run_store: RunStore | None = None,
+        default_budget: RunBudget | None = None,
     ) -> None:
         self.llm = llm
         self.memory = memory
@@ -94,6 +101,7 @@ class Agent:
         self.max_input_chars = max_input_chars
         self.tracer = tracer or Tracer()
         self.workspace_dir = Path(workspace_dir) if workspace_dir else None
+        self.default_budget: RunBudget = default_budget or RunBudget()
         self._running: set[str] = set()     # 单进程会话互斥集合（多实例可换分布式锁）
         self.run_store: RunStore = run_store or InMemoryRunStore()
         self.run_lifecycle = RunLifecycle(self.run_store)
@@ -111,7 +119,14 @@ class Agent:
         query: str,
         tools: list[dict[str, Any]] | None,
         extra_notice: str | None = None,
+        *,
+        token: CancellationToken | None = None,
+        tracker: BudgetTracker | None = None,
     ) -> AsyncIterator[AgentEvent | Message]:
+        if token is not None:
+            token.check()
+        if tracker is not None:
+            tracker.consume_llm_call()
         bundle = self.memory.build_context(
             state,
             working,
@@ -131,6 +146,8 @@ class Agent:
             messages,
             tools,
         ):
+            if token is not None:
+                token.check()
             if ev.type == "content_delta":
                 yield AgentEvent(
                     type=CONTENT_DELTA,
@@ -145,6 +162,8 @@ class Agent:
                 completed = ev.message
                 if (tr := current_trace()) is not None and ev.usage:
                     tr.add_usage(ev.usage)
+                if tracker is not None and ev.usage:
+                    tracker.add_usage(ev.usage)
         if completed is None:
             raise LLMError("模型未返回完整消息")
         yield completed
@@ -195,6 +214,8 @@ class Agent:
         run_id: str | None = None,
         tool_ctx: ToolContext | None = None,
         invocation_source: str = "direct",
+        token: CancellationToken | None = None,
+        tracker: BudgetTracker | None = None,
     ) -> AsyncIterator[AgentEvent]:
         rejected = rejected or set()
         runnable = [
@@ -202,6 +223,10 @@ class Agent:
             for c in calls
             if c.id not in blocked and c.id not in rejected
         ]
+        if token is not None:
+            token.check()
+        if tracker is not None and runnable:
+            tracker.consume_tool_call(len(runnable))
         for c in calls:
             status = (
                 "blocked"
@@ -229,6 +254,7 @@ class Agent:
         batch = await self.executor.execute_batch(
             runnable,
             ctx,
+            token=token,
         )
         results = {r.tool_call_id: r for r in batch}
 
@@ -314,6 +340,7 @@ class Agent:
         *,
         deadline_at: float | None = None,
         tool_ctx: ToolContext | None = None,
+        budget: RunBudget | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """处理一条用户输入，以事件流形式返回整个推理过程。"""
         text = (user_input or "").strip()
@@ -343,6 +370,7 @@ class Agent:
                 run_id=rid,
                 token=tok,
                 tool_ctx=tool_ctx,
+                budget=budget,
             ),
         ):
             yield event
@@ -355,6 +383,7 @@ class Agent:
         *,
         deadline_at: float | None = None,
         tool_ctx: ToolContext | None = None,
+        budget: RunBudget | None = None,
     ) -> dict[str, Any]:
         """非流式便捷接口：汇总事件流为最终结果。"""
         return await collect(
@@ -364,6 +393,7 @@ class Agent:
                 user_id,
                 deadline_at=deadline_at,
                 tool_ctx=tool_ctx,
+                budget=budget,
             )
         )
 
@@ -655,6 +685,41 @@ class Agent:
                 run_id=active_run_id,
                 trace_id=trace.trace_id,
             )
+        except BudgetExceededError as exc:
+            error = str(exc)
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code="budget_exceeded",
+                    message=str(exc),
+                    trace=trace,
+                )
+            yield error_event(
+                "budget_exceeded",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+                dimension=exc.dimension,
+                limit=exc.limit,
+                used=exc.used,
+            )
+        except LoopTrippedError as exc:
+            error = str(exc)
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code="loop_guard_tripped",
+                    message=str(exc),
+                    trace=trace,
+                )
+            yield error_event(
+                "loop_guard_tripped",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+                violations=exc.violations,
+                max_violations=exc.max_violations,
+            )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             if active_run_id is not None:
@@ -689,6 +754,7 @@ class Agent:
         run_id: str | None = None,
         token: CancellationToken | None = None,
         tool_ctx: ToolContext | None = None,
+        budget: RunBudget | None = None,
     ) -> AsyncIterator[AgentEvent]:
         state = await self.memory.load(
             session_id,
@@ -710,6 +776,7 @@ class Agent:
                 content=text,
             )
         )
+        tracker = BudgetTracker(budget or self.default_budget)
         async for event in self._run_loop(
             state,
             working,
@@ -719,6 +786,7 @@ class Agent:
             run_id=run_id,
             token=token,
             tool_ctx=tool_ctx,
+            tracker=tracker,
         ):
             yield event
 
@@ -731,7 +799,8 @@ class Agent:
         *,
         run_id: str | None = None,
         token: CancellationToken | None = None,
-        tool_ctx: ToolContext | None = None
+        tool_ctx: ToolContext | None = None,
+        budget: RunBudget | None = None,
     ) -> AsyncIterator[AgentEvent]:
         state = await self.memory.load(
             session_id,
@@ -779,6 +848,7 @@ class Agent:
         )
 
         guard = LoopGuard(seen=pending.seen_signatures)
+        tracker = BudgetTracker(budget or self.default_budget)
         state.status = RunStatus.IDLE
         state.pending = None
         if run_id is not None:
@@ -787,6 +857,7 @@ class Agent:
                 {
                     "step": pending.step,
                     "stage": "resume_tools",
+                    "budget": tracker.snapshot(),
                 },
                 token=token,
             )
@@ -803,6 +874,8 @@ class Agent:
                 run_id=run_id,
                 tool_ctx=tool_ctx,
                 invocation_source="approval_resume",
+                token=token,
+                tracker=tracker,
             ):
                 yield event
         # 已产生副作用，立即落盘检查点，防止后续步骤失败导致重复执行已批准动作
@@ -822,9 +895,10 @@ class Agent:
             run_id=run_id,
             token=token,
             tool_ctx=tool_ctx,
+            tracker=tracker,
         ):
             yield event
-            
+
     # ================================================================== ReAct 循环
     async def _run_loop(
         self,
@@ -837,6 +911,7 @@ class Agent:
         run_id: str | None = None,
         token: CancellationToken | None = None,
         tool_ctx: ToolContext | None = None,
+        tracker: BudgetTracker | None = None,
     ) -> AsyncIterator[AgentEvent]:
         loop_ctx = self._build_tool_context(
             state,
@@ -849,12 +924,15 @@ class Agent:
         for step in range(start_step, self.max_steps + 1):
 
             if run_id is not None:
+                checkpoint_data: dict[str, Any] = {
+                    "step": step,
+                    "stage": "llm",
+                }
+                if tracker is not None:
+                    checkpoint_data["budget"] = tracker.snapshot()
                 await self.run_controller.update_checkpoint(
                     run_id,
-                    {
-                        "step": step,
-                        "stage": "llm",
-                    },
+                    checkpoint_data,
                     token=token,
                 )
 
@@ -872,6 +950,8 @@ class Agent:
                     working,
                     query,
                     tools,
+                    token=token,
+                    tracker=tracker,
                 ):
                     if isinstance(event, Message):
                         assistant = event
@@ -885,13 +965,16 @@ class Agent:
                         state,
                         working,
                     )
+                    done_data: dict[str, Any] = {
+                        "content": assistant.content or "",
+                        "steps": step,
+                        "truncated": False,
+                    }
+                    if tracker is not None:
+                        done_data["budget"] = tracker.snapshot()
                     yield AgentEvent(
                         type=DONE,
-                        data={
-                            "content": assistant.content or "",
-                            "steps": step,
-                            "truncated": False,
-                        },
+                        data=done_data,
                     )
                     return
 
@@ -955,10 +1038,17 @@ class Agent:
                     run_id=run_id,
                     tool_ctx=loop_ctx,
                     invocation_source="direct",
+                    token=token,
+                    tracker=tracker,
                 ):
                     yield event
 
                 if guard.tripped:
+                    if tracker is not None and tracker.budget.fail_on_loop_trip:
+                        raise LoopTrippedError(
+                            guard.violations,
+                            guard.max_violations,
+                        )
                     logger.warning("重复调用次数达到上限，强制收尾")
                     break
 
@@ -981,6 +1071,8 @@ class Agent:
                 query,
                 tools=None,
                 extra_notice=FINALIZE_NOTICE,
+                token=token,
+                tracker=tracker,
             ):
                 if isinstance(event, Message):
                     assistant = event
@@ -994,15 +1086,17 @@ class Agent:
                 state,
                 working,
             )
+            final_data: dict[str, Any] = {
+                "content": assistant.content or "",
+                "steps": step + 1,
+                "truncated": True,
+            }
+            if tracker is not None:
+                final_data["budget"] = tracker.snapshot()
             yield AgentEvent(
                 type=DONE,
-                data={
-                    "content": assistant.content or "",
-                    "steps": step + 1,
-                    "truncated": True,
-                },
+                data=final_data,
             )
-
 
     async def resume(
         self,
@@ -1012,6 +1106,7 @@ class Agent:
         user_id: str = "default",
         *,
         tool_ctx: ToolContext | None = None,
+        budget: RunBudget | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """V1.0 兼容入口：按 session_id 对挂起的高危工具审批恢复，并同步推进对应 RunRecord。"""
         waiting_run_id: str | None = None
@@ -1070,6 +1165,7 @@ class Agent:
                 run_id=rid,
                 token=tok,
                 tool_ctx=tool_ctx,
+                budget=budget,
             ),
         ):
             yield event
@@ -1082,6 +1178,7 @@ class Agent:
         decisions: dict[str, bool] | None = None,
         user_id: str = "default",
         tool_ctx: ToolContext | None = None,
+        budget: RunBudget | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """V2.0 入口：按 run_id 跨重启恢复挂起中的审批运行并绑定同一 run_id。"""
         if self.run_controller.is_active(run_id):
@@ -1156,10 +1253,10 @@ class Agent:
                 run_id=rid,
                 token=tok,
                 tool_ctx=tool_ctx,
+                budget=budget,
             ),
         ):
             yield event
-
 
 async def collect(events: AsyncIterator[AgentEvent]) -> dict[str, Any]:
     """把事件流汇总为一个结果字典（用于非流式接口、评测与测试）。"""

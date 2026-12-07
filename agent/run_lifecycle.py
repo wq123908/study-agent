@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import copy
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent.engine.events import AgentEvent
 from agent.observability.tracer import Trace, Tracer, current_trace_id
 from agent.result import TaskError, TaskOutcome, TaskResult
 from agent.run_state import RunPhase, RunRecord
 from agent.run_store import RunStore
+
+if TYPE_CHECKING:
+    from agent.engine.events import AgentEvent
 
 RUN_PHASE_CHANGED = "run_phase_changed"
 
@@ -131,6 +133,8 @@ def phase_changed_event(
 ) -> AgentEvent:
     """构造标准化的状态转移事件，供 CLI / SSE / 审计消费者订阅。"""
     effective_trace_id = trace_id or _active_trace_id() or record.latest_trace_id
+    from agent.engine.events import AgentEvent
+
     return AgentEvent(
         type=RUN_PHASE_CHANGED,
         data={

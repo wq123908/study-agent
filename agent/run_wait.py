@@ -8,13 +8,15 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent.engine.events import AgentEvent
 from agent.observability.tracer import Trace
 from agent.run_lifecycle import RunLifecycle
 from agent.run_state import RunPhase, RunRecord
 from agent.state import PendingApproval
+
+if TYPE_CHECKING:
+    from agent.engine.events import AgentEvent
 
 def _new_wait_id() -> str:
     """生成带前缀的唯一等待标识，防止旧唤醒请求误触发新等待。"""

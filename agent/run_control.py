@@ -5,14 +5,16 @@ import asyncio
 import copy
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from agent.engine.events import AgentEvent
 from agent.observability.tracer import Trace
 from agent.result import TaskError
 from agent.run_lifecycle import RunLifecycle
 from agent.run_state import RunPhase, RunRecord
 from agent.run_wait import ResumeInput, ResumeOutcome, RunWaitManager
+
+if TYPE_CHECKING:
+    from agent.engine.events import AgentEvent
 
 
 class RunAlreadyActiveError(RuntimeError):

@@ -15,8 +15,18 @@ from agent.data_policy import (
     DataPurpose,
     EgressContext,
 )
+from agent.execution_policy import (
+    RetryPolicy,
+    is_transient_exception,
+    sleep_with_cancel,
+)
 from agent.message import ToolCallItem
 from agent.observability.tracer import span
+from agent.run_control import (
+    CancellationToken,
+    RunCancelledError,
+    RunDeadlineExceededError,
+)
 from agent.tools.base import RiskLevel, ToolContext, ToolRegistry, ToolSpec
 from agent.tools.contracts import (
     ToolErrorCategory,
@@ -35,6 +45,48 @@ from agent.tools.policy import (
 logger = logging.getLogger(__name__)
 FaultInjector = Callable[[str], BaseException | None]  # 故障注入钩子（供混沌评测使用）
 
+async def _await_with_cancel(
+    coro: Any,
+    timeout: float,
+    token: CancellationToken | None,
+) -> Any:
+    """在超时与取消令牌双重约束下等待单次工具执行完成。"""
+    if token is None:
+        return await asyncio.wait_for(
+            coro,
+            timeout=timeout,
+        )
+    token.check()
+    run_task = asyncio.create_task(coro)
+    cancel_task = asyncio.create_task(token.wait_cancelled())
+    try:
+        done, _ = await asyncio.wait(
+            {run_task, cancel_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done:
+            run_task.cancel()
+            try:
+                await run_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            token.check()
+        if run_task in done:
+            return run_task.result()
+        run_task.cancel()
+        try:
+            await run_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        raise asyncio.TimeoutError()
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            try:
+                await cancel_task
+            except asyncio.CancelledError:
+                pass
 
 class ToolExecutor:
     def __init__(
@@ -46,6 +98,7 @@ class ToolExecutor:
         fault_injector: FaultInjector | None = None,
         policy: ToolPolicy | None = None,
         data_policy: DataEgressPolicy | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.registry = registry
         self.default_timeout = default_timeout
@@ -53,6 +106,7 @@ class ToolExecutor:
         self.fault_injector = fault_injector
         self.policy: ToolPolicy = policy or AllowAllToolPolicy()
         self.data_policy: DataEgressPolicy = data_policy or AllowAllDataPolicy()
+        self.retry_policy: RetryPolicy = retry_policy or RetryPolicy()
         self._semaphore = asyncio.Semaphore(max_concurrency)  # 限制同时执行的工具总数
 
     def authorize(
@@ -215,6 +269,8 @@ class ToolExecutor:
         call: ToolCallItem,
         ctx: ToolContext | None,
         finish: Callable[..., ToolResult],
+        *,
+        token: CancellationToken | None = None,
     ) -> ToolResult:
         try:
             raw_args = json.loads(call.arguments or "{}")
@@ -266,93 +322,170 @@ class ToolExecutor:
         if spec.context_param:
             validated[spec.context_param] = effective_ctx
 
-        timeout = spec.timeout or self.default_timeout
-        async with self._semaphore:
-            try:
-                if (
-                    self.fault_injector
-                    and (fault := self.fault_injector(spec.name)) is not None
-                ):
-                    raise fault
-                if spec.is_async:
-                    coro = spec.func(**validated)
-                else:
-                    coro = asyncio.to_thread(
-                        spec.func,
-                        **validated,
+        base_timeout = spec.timeout or self.default_timeout
+        attempt = 1
+        while True:
+            attempt_timeout = self.retry_policy.effective_timeout(
+                base_timeout,
+                token,
+            )
+            retry_delay: float | None = None
+            async with self._semaphore:
+                try:
+                    if (
+                        self.fault_injector
+                        and (fault := self.fault_injector(spec.name)) is not None
+                    ):
+                        raise fault
+                    if spec.is_async:
+                        coro = spec.func(**validated)
+                    else:
+                        coro = asyncio.to_thread(
+                            spec.func,
+                            **validated,
+                        )
+                    output = await _await_with_cancel(
+                        coro,
+                        attempt_timeout,
+                        token,
                     )
-                output = await asyncio.wait_for(
-                    coro,
-                    timeout=timeout,
-                )
-                return self._handle_output(
-                    spec=spec,
-                    output=output,
-                    finish=finish,
-                )
-            except (asyncio.TimeoutError, TimeoutError):
-                if spec.risk_level in (RiskLevel.WRITE, RiskLevel.HIGH_RISK):
-                    sync_thread = not spec.is_async
-                    err = ToolErrorDetail(
-                        category=ToolErrorCategory.STATE_UNKNOWN,
-                        code="timeout_state_unknown",
-                        message=(
-                            f"副作用工具 '{spec.name}' 超过 {timeout}s 未响应，"
-                            "后台执行状态未知，需核对后再决定后续动作"
-                        ),
-                        retryable=False,
-                        details={
-                            "timeout_seconds": timeout,
-                            "risk_level": spec.risk_level.value,
-                            "sync_thread": sync_thread,
-                        },
+                    return self._handle_output(
+                        spec=spec,
+                        output=output,
+                        finish=finish,
                     )
-                    return finish(
-                        content=(
-                            f"[工具执行超时·状态未知] 副作用工具 '{spec.name}' 超过 {timeout}s 未响应，"
-                            "后台可能已完成写入，禁止盲目重试，请进行结果核对。"
-                        ),
-                        ok=False,
-                        error_type="timeout",
-                        status=ToolResultStatus.UNKNOWN,
-                        error=err,
-                        needs_verification=True,
-                    )
-                err = ToolErrorDetail(
-                    category=ToolErrorCategory.TIMEOUT,
-                    code="timeout",
-                    message=f"只读工具 '{spec.name}' 超过 {timeout}s 未响应",
-                    retryable=True,
-                    details={"timeout_seconds": timeout},
+                except (RunCancelledError, RunDeadlineExceededError):
+                    raise
+                except (asyncio.TimeoutError, TimeoutError):
+                    if spec.risk_level in (RiskLevel.WRITE, RiskLevel.HIGH_RISK):
+                        sync_thread = not spec.is_async
+                        err = ToolErrorDetail(
+                            category=ToolErrorCategory.STATE_UNKNOWN,
+                            code="timeout_state_unknown",
+                            message=(
+                                f"副作用工具 '{spec.name}' 超过 {attempt_timeout}s 未响应，"
+                                "后台执行状态未知，需核对后再决定后续动作"
+                            ),
+                            retryable=False,
+                            details={
+                                "timeout_seconds": attempt_timeout,
+                                "risk_level": spec.risk_level.value,
+                                "sync_thread": sync_thread,
+                                "attempts": attempt,
+                            },
+                        )
+                        return finish(
+                            content=(
+                                f"[工具执行超时·状态未知] 副作用工具 '{spec.name}' 超过 {attempt_timeout}s 未响应，"
+                                "后台可能已完成写入，禁止盲目重试，请进行结果核对。"
+                            ),
+                            ok=False,
+                            error_type="timeout",
+                            status=ToolResultStatus.UNKNOWN,
+                            error=err,
+                            needs_verification=True,
+                        )
+                    if token is not None:
+                        token.check()
+                    if self.retry_policy.should_retry(
+                        spec.risk_level,
+                        attempt,
+                        True,
+                    ):
+                        retry_delay = self.retry_policy.backoff_seconds(attempt)
+                        logger.warning(
+                            "工具 %s 第 %d 次超时(%.2fs)，%.3fs 后重试",
+                            spec.name,
+                            attempt,
+                            attempt_timeout,
+                            retry_delay,
+                        )
+                    else:
+                        err = ToolErrorDetail(
+                            category=ToolErrorCategory.TIMEOUT,
+                            code="timeout",
+                            message=f"只读工具 '{spec.name}' 超过 {attempt_timeout}s 未响应",
+                            retryable=True,
+                            details={
+                                "timeout_seconds": attempt_timeout,
+                                "attempts": attempt,
+                            },
+                        )
+                        return finish(
+                            content=f"[工具执行超时] 工具 '{spec.name}' 超过 {attempt_timeout}s 未响应，可稍后重试或换用其他方式。",
+                            ok=False,
+                            error_type="timeout",
+                            status=ToolResultStatus.FAILED,
+                            error=err,
+                        )
+                except Exception as exc:
+                    if is_transient_exception(exc):
+                        if token is not None:
+                            token.check()
+                        if self.retry_policy.should_retry(
+                            spec.risk_level,
+                            attempt,
+                            True,
+                        ):
+                            retry_delay = self.retry_policy.backoff_seconds(attempt)
+                            logger.warning(
+                                "工具 %s 第 %d 次遇临时故障 %s，%.3fs 后重试",
+                                spec.name,
+                                attempt,
+                                type(exc).__name__,
+                                retry_delay,
+                            )
+                        else:
+                            err = ToolErrorDetail(
+                                category=ToolErrorCategory.TRANSIENT,
+                                code="transient_error",
+                                message=f"{type(exc).__name__}: {exc}",
+                                retryable=spec.risk_level is RiskLevel.READ_ONLY,
+                                details={
+                                    "exception_type": type(exc).__name__,
+                                    "attempts": attempt,
+                                },
+                            )
+                            return finish(
+                                content=f"[临时工具故障] 工具 '{spec.name}' 暂时不可用: {type(exc).__name__}: {exc}",
+                                ok=False,
+                                error_type="transient_error",
+                                status=ToolResultStatus.FAILED,
+                                error=err,
+                            )
+                    else:
+                        logger.exception("工具 %s 运行异常", spec.name)
+                        err = ToolErrorDetail(
+                            category=ToolErrorCategory.EXECUTION_ERROR,
+                            code="exception",
+                            message=f"{type(exc).__name__}: {exc}",
+                            retryable=False,
+                            details={
+                                "exception_type": type(exc).__name__,
+                                "attempts": attempt,
+                            },
+                        )
+                        return finish(
+                            content=f"[工具运行异常] 工具 '{spec.name}' 内部报错: {type(exc).__name__}: {exc}",
+                            ok=False,
+                            error_type="exception",
+                            status=ToolResultStatus.FAILED,
+                            error=err,
+                        )
+
+            if retry_delay is not None:
+                await sleep_with_cancel(
+                    retry_delay,
+                    token,
                 )
-                return finish(
-                    content=f"[工具执行超时] 工具 '{spec.name}' 超过 {timeout}s 未响应，可稍后重试或换用其他方式。",
-                    ok=False,
-                    error_type="timeout",
-                    status=ToolResultStatus.FAILED,
-                    error=err,
-                )
-            except Exception as exc:
-                logger.exception("工具 %s 运行异常", spec.name)
-                err = ToolErrorDetail(
-                    category=ToolErrorCategory.EXECUTION_ERROR,
-                    code="exception",
-                    message=f"{type(exc).__name__}: {exc}",
-                    retryable=False,
-                    details={"exception_type": type(exc).__name__},
-                )
-                return finish(
-                    content=f"[工具运行异常] 工具 '{spec.name}' 内部报错: {type(exc).__name__}: {exc}",
-                    ok=False,
-                    error_type="exception",
-                    status=ToolResultStatus.FAILED,
-                    error=err,
-                )
+                attempt += 1
 
     async def execute_one(
         self,
         call: ToolCallItem,
         ctx: ToolContext | None = None,
+        *,
+        token: CancellationToken | None = None,
     ) -> ToolResult:
         started = time.perf_counter()
 
@@ -384,6 +517,8 @@ class ToolExecutor:
             name=call.name,
             input={"arguments": call.arguments},
         ) as sp:
+            if token is not None:
+                token.check()
             spec = self.registry.get(call.name)
             if spec is None:
                 err = ToolErrorDetail(
@@ -430,6 +565,7 @@ class ToolExecutor:
                         call=call,
                         ctx=effective_ctx,
                         finish=finish,
+                        token=token,
                     )
             sp.update(
                 output=result.content[:500],
@@ -453,12 +589,15 @@ class ToolExecutor:
         self,
         calls: list[ToolCallItem],
         ctx: ToolContext | None = None,
+        *,
+        token: CancellationToken | None = None,
     ) -> list[ToolResult]:
         """并发执行同一步内的多个工具调用，结果顺序与输入一致。"""
         coros = [
             self.execute_one(
                 call=c,
                 ctx=ctx,
+                token=token,
             )
             for c in calls
         ]
