@@ -20,6 +20,11 @@ from agent.tools.contracts import (
     ToolResultStatus,
     validate_tool_output,
 )
+from agent.tools.policy import (
+    AllowAllToolPolicy,
+    AuthorizationDecision,
+    ToolPolicy,
+)
 
 logger = logging.getLogger(__name__)
 FaultInjector = Callable[[str], BaseException | None]  # 故障注入钩子（供混沌评测使用）
@@ -33,15 +38,63 @@ class ToolExecutor:
         max_concurrency: int = 5,
         max_output_chars: int = 4000,
         fault_injector: FaultInjector | None = None,
+        policy: ToolPolicy | None = None,
     ) -> None:
         self.registry = registry
         self.default_timeout = default_timeout
         self.max_output_chars = max_output_chars
         self.fault_injector = fault_injector
+        self.policy: ToolPolicy = policy or AllowAllToolPolicy()
         self._semaphore = asyncio.Semaphore(max_concurrency)  # 限制同时执行的工具总数
 
-    def openai_schemas(self, allowed: set[str] | None = None) -> list[dict[str, Any]]:
-        return self.registry.openai_schemas(allowed)
+    def authorize(
+        self,
+        name: str,
+        ctx: ToolContext | None = None,
+    ) -> AuthorizationDecision:
+        """对单个工具执行统一权限判定（供引擎与执行入口共用）。"""
+        spec = self.registry.get(name)
+        if spec is None:
+            return AuthorizationDecision(
+                allowed=False,
+                code="unknown_tool",
+                reason=f"未注册工具 '{name}'",
+            )
+        return self.policy.authorize(
+            spec,
+            ctx or ToolContext(),
+        )
+
+    def visible_tool_names(
+        self,
+        ctx: ToolContext | None = None,
+        *,
+        allowed: set[str] | None = None,
+    ) -> list[str]:
+        """返回当前上下文可见且获授权的工具名称列表。"""
+        effective_ctx = ctx or ToolContext()
+        visible: list[str] = []
+        for name in self.registry.names():
+            if allowed is not None and name not in allowed:
+                continue
+            spec = self.registry.get(name)
+            if spec is not None and self.policy.authorize(spec, effective_ctx).allowed:
+                visible.append(name)
+        return visible
+
+    def openai_schemas(
+        self,
+        allowed: set[str] | None = None,
+        *,
+        ctx: ToolContext | None = None,
+    ) -> list[dict[str, Any]]:
+        visible = set(
+            self.visible_tool_names(
+                ctx=ctx,
+                allowed=allowed,
+            )
+        )
+        return self.registry.openai_schemas(visible)
 
     def risk_of(self, name: str) -> RiskLevel | None:
         spec = self.registry.get(name)
@@ -312,12 +365,37 @@ class ToolExecutor:
                     error=err,
                 )
             else:
-                result = await self._run(
-                    spec=spec,
-                    call=call,
-                    ctx=ctx,
-                    finish=finish,
+                effective_ctx = ctx or ToolContext()
+                decision = self.policy.authorize(
+                    spec,
+                    effective_ctx,
                 )
+                if not decision.allowed:
+                    err = ToolErrorDetail(
+                        category=ToolErrorCategory.UNAUTHORIZED,
+                        code=decision.code or "unauthorized",
+                        message=decision.reason or f"无权执行工具 '{spec.name}'",
+                        retryable=False,
+                        details={
+                            "user_id": effective_ctx.user_id,
+                            "tenant_id": effective_ctx.tenant_id,
+                            "invocation_source": effective_ctx.invocation_source,
+                        },
+                    )
+                    result = finish(
+                        content=f"[权限拒绝] 工具 '{spec.name}' 未获授权: {err.message}",
+                        ok=False,
+                        error_type="unauthorized",
+                        status=ToolResultStatus.FAILED,
+                        error=err,
+                    )
+                else:
+                    result = await self._run(
+                        spec=spec,
+                        call=call,
+                        ctx=effective_ctx,
+                        finish=finish,
+                    )
             sp.update(
                 output=result.content[:500],
                 ok=result.ok,

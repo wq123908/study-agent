@@ -148,6 +148,41 @@ class Agent:
             raise LLMError("模型未返回完整消息")
         yield completed
 
+    def _build_tool_context(
+        self,
+        state: SessionState,
+        *,
+        run_id: str | None = None,
+        base_ctx: ToolContext | None = None,
+        invocation_source: str = "direct",
+    ) -> ToolContext:
+        """统一组装工具执行上下文：直接调用与审批恢复共用同一身份、角色与权限。"""
+        if base_ctx is None:
+            return ToolContext(
+                session_id=state.session_id,
+                user_id=state.user_id,
+                workspace_dir=self.workspace_dir,
+                long_term=self.memory.long_term,
+                run_id=run_id,
+                invocation_source=invocation_source,
+            )
+        return ToolContext(
+            session_id=state.session_id,
+            user_id=(
+                base_ctx.user_id
+                if base_ctx.user_id != "default"
+                else state.user_id
+            ),
+            workspace_dir=base_ctx.workspace_dir or self.workspace_dir,
+            long_term=base_ctx.long_term or self.memory.long_term,
+            extras=dict(base_ctx.extras),
+            run_id=run_id or base_ctx.run_id,
+            tenant_id=base_ctx.tenant_id,
+            roles=base_ctx.roles,
+            permissions=base_ctx.permissions,
+            invocation_source=invocation_source,
+        )
+
     async def _execute_calls(
         self,
         calls: list[ToolCallItem],
@@ -156,6 +191,9 @@ class Agent:
         *,
         blocked: set[str],
         rejected: set[str] | None = None,
+        run_id: str | None = None,
+        tool_ctx: ToolContext | None = None,
+        invocation_source: str = "direct",
     ) -> AsyncIterator[AgentEvent]:
         rejected = rejected or set()
         runnable = [
@@ -181,11 +219,11 @@ class Agent:
                 },
             )
 
-        ctx = ToolContext(
-            session_id=state.session_id,
-            user_id=state.user_id,
-            workspace_dir=self.workspace_dir,
-            long_term=self.memory.long_term,
+        ctx = self._build_tool_context(
+            state,
+            run_id=run_id,
+            base_ctx=tool_ctx,
+            invocation_source=invocation_source,
         )
         batch = await self.executor.execute_batch(
             runnable,
@@ -274,6 +312,7 @@ class Agent:
         user_id: str = "default",
         *,
         deadline_at: float | None = None,
+        tool_ctx: ToolContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """处理一条用户输入，以事件流形式返回整个推理过程。"""
         text = (user_input or "").strip()
@@ -302,6 +341,7 @@ class Agent:
                 text,
                 run_id=rid,
                 token=tok,
+                tool_ctx=tool_ctx,
             ),
         ):
             yield event
@@ -313,6 +353,7 @@ class Agent:
         user_id: str = "default",
         *,
         deadline_at: float | None = None,
+        tool_ctx: ToolContext | None = None,
     ) -> dict[str, Any]:
         """非流式便捷接口：汇总事件流为最终结果。"""
         return await collect(
@@ -321,6 +362,7 @@ class Agent:
                 user_input,
                 user_id,
                 deadline_at=deadline_at,
+                tool_ctx=tool_ctx,
             )
         )
 
@@ -630,6 +672,7 @@ class Agent:
         *,
         run_id: str | None = None,
         token: CancellationToken | None = None,
+        tool_ctx: ToolContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         state = await self.memory.load(
             session_id,
@@ -659,6 +702,7 @@ class Agent:
             query=text,
             run_id=run_id,
             token=token,
+            tool_ctx=tool_ctx,
         ):
             yield event
 
@@ -671,6 +715,7 @@ class Agent:
         *,
         run_id: str | None = None,
         token: CancellationToken | None = None,
+        tool_ctx: ToolContext | None = None
     ) -> AsyncIterator[AgentEvent]:
         state = await self.memory.load(
             session_id,
@@ -739,6 +784,9 @@ class Agent:
                 state,
                 blocked=set(pending.blocked_ids),
                 rejected=rejected,
+                run_id=run_id,
+                tool_ctx=tool_ctx,
+                invocation_source="approval_resume",
             ):
                 yield event
         # 已产生副作用，立即落盘检查点，防止后续步骤失败导致重复执行已批准动作
@@ -757,6 +805,7 @@ class Agent:
             query=query,
             run_id=run_id,
             token=token,
+            tool_ctx=tool_ctx,
         ):
             yield event
             
@@ -771,8 +820,15 @@ class Agent:
         query: str,
         run_id: str | None = None,
         token: CancellationToken | None = None,
+        tool_ctx: ToolContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
-        tools = self.executor.openai_schemas()
+        loop_ctx = self._build_tool_context(
+            state,
+            run_id=run_id,
+            base_ctx=tool_ctx,
+            invocation_source="direct",
+        )
+        tools = self.executor.openai_schemas(ctx=loop_ctx)
         step = start_step - 1
         for step in range(start_step, self.max_steps + 1):
 
@@ -834,7 +890,12 @@ class Agent:
                 high_risk = [
                     tc
                     for tc in assistant.tool_calls
-                    if tc.id not in blocked and self.executor.is_high_risk(tc.name)
+                    if tc.id not in blocked
+                    and self.executor.is_high_risk(tc.name)
+                    and self.executor.authorize(
+                        tc.name,
+                        loop_ctx,
+                    ).allowed
                 ]
                 if high_risk:
                     state.messages = list(working)
@@ -875,6 +936,9 @@ class Agent:
                     working,
                     state,
                     blocked=blocked,
+                    run_id=run_id,
+                    tool_ctx=loop_ctx,
+                    invocation_source="direct",
                 ):
                     yield event
 
@@ -930,6 +994,8 @@ class Agent:
         approve: bool | None = None,
         decisions: dict[str, bool] | None = None,
         user_id: str = "default",
+        *,
+        tool_ctx: ToolContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """V1.0 兼容入口：按 session_id 对挂起的高危工具审批恢复，并同步推进对应 RunRecord。"""
         waiting_run_id: str | None = None
@@ -987,6 +1053,7 @@ class Agent:
                 decisions,
                 run_id=rid,
                 token=tok,
+                tool_ctx=tool_ctx,
             ),
         ):
             yield event
@@ -998,6 +1065,7 @@ class Agent:
         approve: bool | None = None,
         decisions: dict[str, bool] | None = None,
         user_id: str = "default",
+        tool_ctx: ToolContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """V2.0 入口：按 run_id 跨重启恢复挂起中的审批运行并绑定同一 run_id。"""
         if self.run_controller.is_active(run_id):
@@ -1071,6 +1139,7 @@ class Agent:
                 resolved,
                 run_id=rid,
                 token=tok,
+                tool_ctx=tool_ctx,
             ),
         ):
             yield event

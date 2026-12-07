@@ -19,7 +19,12 @@ from agent.tools.contracts import (
     validate_tool_output,
 )
 from agent.tools.executor import ToolExecutor
-
+from agent.tools.policy import (
+    AllowAllToolPolicy,
+    AuthorizationDecision,
+    RuleBasedToolPolicy,
+    ToolPolicy,
+)
 
 def default_registry() -> ToolRegistry:
     """创建一个已注册全部内置工具的注册表。"""
@@ -42,4 +47,8 @@ __all__ = [
     "default_registry",
     "register_builtin_tools",
     "safe_eval",
+    "AuthorizationDecision",
+    "ToolPolicy",
+    "AllowAllToolPolicy",
+    "RuleBasedToolPolicy",
 ]

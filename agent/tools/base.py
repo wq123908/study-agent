@@ -1,7 +1,8 @@
-"""声明式工具基础模型：风险分级、执行上下文、输出契约与 OpenAI Schema 转换。"""
+"""声明式工具基础模型：风险分级、执行上下文、输出契约、权限声明与 OpenAI Schema 转换。"""
 from __future__ import annotations
 
 import inspect
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, get_type_hints
@@ -12,22 +13,45 @@ if TYPE_CHECKING:
     from agent.memory.long_term import LongTermMemory
 
 
-class RiskLevel(str,Enum):
+def _to_frozenset(items: Iterable[str] | None) -> frozenset[str]:
+    if not items:
+        return frozenset()
+    return frozenset(
+        str(item).strip()
+        for item in items
+        if str(item).strip()
+    )
+
+
+class RiskLevel(str, Enum):
     READ_ONLY = "READ_ONLY"   # 只读，可自动执行
     WRITE = "WRITE"           # 有副作用但可控，可自动执行
     HIGH_RISK = "HIGH_RISK"   # 高危，必须人工审批（Human-in-the-Loop）
 
+
 @dataclass
 class ToolContext:
-    """执行期上下文，按需注入工具函数（不会暴露给大模型）。"""
+    """执行期上下文，按需注入工具函数并参与授权判定（不会暴露给大模型）。"""
+
     session_id: str = "default"
     user_id: str = "default"
     workspace_dir: Any = None
     long_term: "LongTermMemory | None" = None
     extras: dict[str, Any] = field(default_factory=dict)
+    run_id: str | None = None
+    tenant_id: str = "default"
+    roles: frozenset[str] = field(default_factory=frozenset)
+    permissions: frozenset[str] = field(default_factory=frozenset)
+    invocation_source: str = "direct"
+
+    def __post_init__(self) -> None:
+        self.roles = _to_frozenset(self.roles)
+        self.permissions = _to_frozenset(self.permissions)
+
 
 class _StrictArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")  # 禁止模型传入未定义的额外参数
+
 
 @dataclass
 class ToolSpec:
@@ -39,6 +63,8 @@ class ToolSpec:
     timeout: float | None = None                 # None 表示使用执行器默认超时
     context_param: str | None = None             # 需要注入 ToolContext 的参数名
     output_model: type[BaseModel] | None = None  # 可选输出契约模型，执行后强制校验
+    required_roles: frozenset[str] = field(default_factory=frozenset)
+    required_permissions: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def is_async(self) -> bool:
@@ -65,7 +91,7 @@ class ToolSpec:
             return None
         return self.output_model.model_json_schema()
 
-@dataclass
+
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
@@ -77,6 +103,8 @@ class ToolRegistry:
         risk_level: RiskLevel | str = RiskLevel.READ_ONLY,
         timeout: float | None = None,
         output_model: type[BaseModel] | None = None,
+        required_roles: Iterable[str] | None = None,
+        required_permissions: Iterable[str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             self.add(
@@ -86,11 +114,13 @@ class ToolRegistry:
                 risk_level=risk_level,
                 timeout=timeout,
                 output_model=output_model,
+                required_roles=required_roles,
+                required_permissions=required_permissions,
             )
             return func
 
         return decorator
-    
+
     def add(
         self,
         func: Callable[..., Any],
@@ -99,6 +129,8 @@ class ToolRegistry:
         risk_level: RiskLevel | str = RiskLevel.READ_ONLY,
         timeout: float | None = None,
         output_model: type[BaseModel] | None = None,
+        required_roles: Iterable[str] | None = None,
+        required_permissions: Iterable[str] | None = None,
     ) -> ToolSpec:
         tool_name = name or func.__name__
         if tool_name in self._tools:
@@ -145,10 +177,12 @@ class ToolRegistry:
             timeout=timeout,
             context_param=context_param,
             output_model=output_model,
+            required_roles=_to_frozenset(required_roles),
+            required_permissions=_to_frozenset(required_permissions),
         )
         self._tools[tool_name] = spec
         return spec
-    
+
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 

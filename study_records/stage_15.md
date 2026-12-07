@@ -1,6 +1,6 @@
 # 阶段 15 学习记录
 
-阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1 已验收通过，下一步进入 15.2 执行上下文与授权）**。
+阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.2 已验收通过，下一步进入 15.3 数据发送策略）**。
 
 ## 目标与全局位置
 
@@ -22,8 +22,8 @@
 
 | 环节 | 主题 | 状态 | 实际提交 |
 | --- | --- | --- | --- |
-| 15.1 | 结构化工具结果 | ✅ 已完成 | `study(stage-15.1)` |
-| 15.2 | 执行上下文与授权 | ⏳ 待开始 | 待提交 |
+| 15.1 | 结构化工具结果 | ✅ 已完成 | `b3f2ce8` |
+| 15.2 | 执行上下文与授权 | ✅ 已完成 | `study(stage-15.2)` |
 | 15.3 | 数据发送策略 | ⏳ 待开始 | 待提交 |
 | 15.4 | 重试、预算和中断 | ⏳ 待开始 | 待提交 |
 | 15.5 | 动作回执与防重 | ⏳ 待开始 | 待提交 |
@@ -66,4 +66,41 @@
 | 问题与修复 | 首次运行时 `contracts.py` 重复粘贴了 `to_task_result` 漏掉 `summarize_tool_results_for_task`，`executor.py` 替换 `_run`/`execute_one` 时漏掉末尾 `execute_batch`；逐一补齐后全部一次通过 |
 | 掌握情况 | 已掌握工具三态结果（`SUCCEEDED`/`FAILED`/`UNKNOWN`）、输出契约与 `allow_nan=False` 严格校验、只读超时与同步写超时分流语义及未知结果向阶段 13 `TaskOutcome.NEEDS_VERIFICATION` 回传机制 |
 | 下一步 | 进入 15.2 执行上下文与授权（扩展 `ToolContext` + 可见/执行双门禁鉴权） |
-| 提交号与学习时长 | `study(stage-15.1)`；2026-12-07 `09:44 ~ 10:28`（44 分钟） |
+| 提交号与学习时长 | `b3f2ce8`；2026-12-07 `09:44 ~ 10:28`（44 分钟） |
+
+---
+
+## 15.2 执行上下文与授权
+
+### 原理与模块设计
+
+- **新增 `agent/tools/policy.py`**：定义 `AuthorizationDecision`、`ToolPolicy` 协议、`AllowAllToolPolicy`（默认向后兼容）与 `RuleBasedToolPolicy`（支持黑名单、白名单、最高风险等级、工具/策略级角色与权限要求及自定义动态校验器）。
+- **扩展 `agent/tools/base.py`**：
+  - `ToolContext` 增加 `run_id`、`tenant_id`、`roles`、`permissions`、`invocation_source`（全带默认值兼容 V1.0）；
+  - `ToolSpec` / `ToolRegistry.tool()` / `ToolRegistry.add()` 增加可选 `required_roles`、`required_permissions`。
+- **升级 `agent/tools/executor.py` 与 `agent/tools/__init__.py`**：
+  - `ToolExecutor` 注入 `policy: ToolPolicy | None`，提供 `visible_tool_names()`、`authorize()`、`openai_schemas(ctx=...)`；
+  - `execute_one()` 在执行工具前强制校验 `policy.authorize(spec, ctx)`，未授权返回 `error_type="unauthorized"` 与 `ToolErrorCategory.UNAUTHORIZED`，绝不执行副作用。
+- **接线 `agent/engine/core.py`**：
+  - `Agent` 统一通过 `_build_tool_context()` 生成运行期上下文；
+  - `_run_loop()` 按上下文过滤可见工具，且高危未授权直接走执行拒绝而非挂起审批；
+  - `chat_stream()` / `chat()` / `resume()` / `resume_run()` 均支持 `tool_ctx`，确保**直接调用和审批恢复应用完全相同的授权规则**（审批等待期间权限被撤回，恢复时立刻拦截且不落盘）。
+
+### 预期验收
+
+- 不同角色的 `ToolContext` 看到不同的 `openai_schemas(ctx=...)`（访客看不到受限写工具，管理员看得到）。
+- 直接调用受限工具（绕过可见列表强行调用）被 `ToolExecutor` 拦截为 `unauthorized` 且函数体不执行。
+- 端到端引擎验证：管理员触发高危写文件挂起审批后，在审批恢复（`resume_run` / `resume`）时切换为降权后的 `ToolContext`（撤销写权限），即便 `approve=True` 也被同一授权策略拦死，沙箱文件绝不被写入；恢复权限后再次批准则正常写盘。
+- 既有 78 项单测继续全部通过。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 15.2 全部验收通过 |
+| 实际改动文件 | `agent/tools/policy.py`（新增 `AuthorizationDecision`、`ToolPolicy`、`AllowAllToolPolicy`、`RuleBasedToolPolicy`）、`agent/tools/base.py`（`ToolContext` 扩 `run_id`/`tenant_id`/`roles`/`permissions`/`invocation_source`，`ToolSpec`/`ToolRegistry` 扩 `required_roles`/`required_permissions`）、`agent/tools/executor.py`（注入 `policy`、`authorize()`、`visible_tool_names()`、`openai_schemas(ctx=...)` 与 `execute_one()` 执行入口硬鉴权）、`agent/tools/__init__.py`（补齐导出）、`agent/engine/core.py`（`_build_tool_context`、直接调用与 `resume`/`resume_run` 审批恢复统一透传 `tool_ctx`） |
+| 实际命令与输出 | `1_direct_auth_ok: True`<br>`2_engine_direct_denied: True`<br>`3_resume_revoked_blocked: True`<br>`4_resume_authorized_ok: True`<br>`py -m pytest -q` → **`78 passed in 2.66s`** |
+| 问题与修复 | ① `core.py` 初期漏改 `chat_stream`/`chat`/`_chat_body`/`resume`/`resume_run` 透传（应用户要求代补）；② `_run_loop` 与 `collect` 处各有 1 处误粘贴重复参数（应用户要求代删）；③ 验收脚本构造 `MemoryManager` 与 `ScriptedLLM` 参数改用仓库实际签名 `ContextWindowBuilder` 与列表脚本后 4 项全绿 |
+| 掌握情况 | 已掌握“模型可见裁剪 + 执行入口硬鉴权”双门禁复用同一 `ToolPolicy`、未授权高危调用直接拒绝不建假审批，以及审批挂起期间被撤权后恢复执行同样被拦截的安全闭环 |
+| 下一步 | 进入 15.3 数据发送策略（主模型/备模型/工具/评测统一外发过滤与脱敏） |
+| 提交号与学习时长 | `study(stage-15.2)`；2026-12-07 `10:44 ~ 11:18`（34 分钟） |
