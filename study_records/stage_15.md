@@ -1,6 +1,6 @@
 # 阶段 15 学习记录
 
-阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.2 已验收通过，下一步进入 15.3 数据发送策略）**。
+阶段主题为 **工具结果与执行策略**。文档创建于 2026-12-07，当前状态为 **🔄 进行中（15.1～15.3 已验收通过，下一步进入 15.4 重试、预算和中断）**。
 
 ## 目标与全局位置
 
@@ -24,7 +24,7 @@
 | --- | --- | --- | --- |
 | 15.1 | 结构化工具结果 | ✅ 已完成 | `b3f2ce8` |
 | 15.2 | 执行上下文与授权 | ✅ 已完成 | `f5d1237` |
-| 15.3 | 数据发送策略 | ⏳ 待开始 | 待提交 |
+| 15.3 | 数据发送策略 | ✅ 已完成 | `study(stage-15.3)` |
 | 15.4 | 重试、预算和中断 | ⏳ 待开始 | 待提交 |
 | 15.5 | 动作回执与防重 | ⏳ 待开始 | 待提交 |
 | 15.6 | 工具策略联验 | ⏳ 待开始 | 待提交 |
@@ -105,8 +105,36 @@
 | 下一步 | 进入 15.3 数据发送策略（主模型/备模型/工具/评测统一外发过滤与脱敏） |
 | 提交号与学习时长 | `f5d1237`；2026-12-07 `10:44 ~ 11:18`（34 分钟） |
 
+---
+
+## 15.3 数据发送策略
+
+### 原理与模块设计
+
+- **新增 `agent/data_policy.py`**：
+  - `DataPurpose`（`GENERATION` / `FALLBACK` / `SUMMARY` / `TOOL_CALL` / `EVALUATION`）与 `PolicyAction`（`ALLOW` / `REDACT` / `DROP` / `BLOCK`）；
+  - `DataPolicyViolationError`、`EgressContext`、`EgressDecision`、`EgressRule`（支持 `fnmatch` 接收方通配、用途过滤、`allow_recipient` 禁发开关、字段黑白名单与预编译文本正则）；
+  - `DataEgressPolicy` 协议、`AllowAllDataPolicy`（默认深拷贝放行，100% 兼容旧基线）与 `RuleBasedDataPolicy`（含 `default_safe()` 内置脱敏规则，递归扫描 `dict`/`list`/`str` 且绝不修改原输入）。
+- **4 路外发入口统一接线**：
+  - `agent/llm/provider.py`：`AsyncLLM` 按主/备模型逐次执行 `_prepare_messages()`（主模型用 `self.purpose`，降级备模型用 `DataPurpose.FALLBACK`）并把命中字段写入 `Span`；新增 `PolicyEnforcingLLM` 包装任意 `LLMClient`（覆盖离线评测 `ReplayLLM` 与单测 `ScriptedLLM`）。
+  - `agent/tools/executor.py`：`ToolExecutor._run()` 在注入 `ToolContext` 之前审查业务参数 `validated`，拦截时复用 15.1 预留的 `ToolErrorCategory.DATA_POLICY_BLOCKED` 且不执行工具函数体。
+  - `agent/engine/core.py`：`_guarded_run()` 捕获 `DataPolicyViolationError`，原子落盘 `FAILED` 并吐出标准错误事件 `data_policy_blocked`。
+  - `agent/factory.py` & `eval/run_eval.py`：`build_agent()` 将同一份 `data_policy` 统一注入模型和 `ToolExecutor`（顺手支持 `policy` 透传），`evaluate_case()` 支持 `data_policy` 并以 `DataPurpose.EVALUATION` 运行。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 15.3 全部验收通过 |
+| 实际改动文件 | `agent/data_policy.py`（用户手写核心策略引擎）、`agent/llm/provider.py`、`agent/tools/executor.py`、`agent/engine/core.py`、`agent/factory.py`、`eval/run_eval.py`（应用户要求代接 5 处胶水接线） |
+| 实际命令与输出 | 第 1 步：`1_redact_and_isolated: True \| hits: ['phone', 'messages[0].content:api_key', 'messages[0].content:phone']`、`2_whitelist_drop: True`、`3_recipient_guard: True`、`4_allow_all: True`<br>第 2 步 4 路联验：`1_llm_primary_fallback: True`、`2_tool_redact_block: True`、`3_eval_and_engine_block: True`<br>`py -m pytest -q` → **`78 passed in 1.92s`**<br>`py -m eval.run_eval` → **12/12 全部 `PASSED`**（轨迹召回 `100.0%`、幻觉率 `0.0%`、忠实度 `5.00/5.0`、自愈 `100.0%`） |
+| 问题与修复 | 验收脚本初版将 `eval.run_eval.evaluate_case` 误写为 `run_case`，修正导入名后全部一次通过 |
+| 掌握情况 | 已掌握接收方/用途/字段/正则统一外发审查、递归深拷贝防污染、主备模型分流策略、在注入 `ToolContext` 前过滤工具参数以及通过 `PolicyEnforcingLLM` 让离线评测与真实模型共用同一发送规则 |
+| 下一步 | 进入 15.4 重试、预算和中断（只读工具重试 + LoopGuard + deadline + Token/调用预算 + 取消） |
+| 提交号与学习时长 | `study(stage-15.3)`；2026-12-07 `20:43 ~ 21:26`（43 分钟） |
+
 ## 交给下一次会话
 
-- **15.1（`b3f2ce8`）与 15.2（`f5d1237`）已全部验收并推送**，全量 78 项测试通过。
-- 下次直接进入 **15.3 数据发送策略**：建立主模型、备用模型、外部工具与评测共用的外发字段过滤与脱敏规则。
+- **15.1（`b3f2ce8`）、15.2（`f5d1237`）与 15.3（`study(stage-15.3)`）已全部验收并推送**，全量 78 项测试与 12 条离线回放通过。
+- 下次直接进入 **15.4 重试、预算和中断**：联动只读工具重试、`LoopGuard`、运行截止、Token/调用次数预算与取消信号，确保临时故障可有限恢复、重复无效调用和超预算有明确终态。
 - 讲解复盘偏好：按 **“① 单独抽出模块原貌 → ② 本节作用（前后对比） → ③ 逐文件具体改动”** 三段式结构复盘；代码交付一次给完整模块。

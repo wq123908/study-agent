@@ -11,7 +11,13 @@ from typing import Any, AsyncIterator, Protocol
 import openai
 from openai import AsyncOpenAI
 
-from agent.config import Config 
+from agent.config import Config
+from agent.data_policy import (
+    AllowAllDataPolicy,
+    DataEgressPolicy,
+    DataPurpose,
+    EgressContext,
+)
 from agent.observability.tracer import current_trace, span
 from agent.message import ASSISTANT, Message, ToolCallItem
 
@@ -71,14 +77,36 @@ class AsyncLLM:
         self,
         config: Config,
         client: AsyncOpenAI | None = None,
+        *,
+        data_policy: DataEgressPolicy | None = None,
+        purpose: DataPurpose = DataPurpose.GENERATION,
     ) -> None:
         self.config = config
+        self.data_policy: DataEgressPolicy = data_policy or AllowAllDataPolicy()
+        self.purpose = purpose
         self.client = client or AsyncOpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
             timeout=config.request_timeout,
             max_retries=0,                  # 关掉 SDK 隐式重试，由本类显式控制退避与降级
         )
+
+    def _prepare_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str,
+        is_fallback: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        effective_purpose = DataPurpose.FALLBACK if is_fallback else self.purpose
+        decision = self.data_policy.enforce(
+            messages,
+            EgressContext(
+                recipient=f"llm:{model}",
+                purpose=effective_purpose,
+            ),
+        )
+        return decision.payload, decision.redacted_fields
 
     def _models(self) -> list[str]:
         models = [self.config.model]
@@ -99,7 +127,12 @@ class AsyncLLM:
         """用于摘要、评测裁判等内部任务的非流式调用。"""
         last_error: BaseException | None = None
         temp = self.config.temperature if temperature is None else temperature
-        for model in self._models():
+        for idx, model in enumerate(self._models()):
+            safe_messages, redacted = self._prepare_messages(
+                messages,
+                model=model,
+                is_fallback=(idx > 0),
+            )
             for attempt in range(1, self.config.max_retries + 1):
                 with span(
                     kind="llm",
@@ -107,10 +140,12 @@ class AsyncLLM:
                     model=model,
                     attempt=attempt,
                 ) as sp:
+                    if redacted:
+                        sp.update(egress_redacted=redacted)
                     try:
                         resp = await self.client.chat.completions.create(
                             model=model,
-                            messages=messages,
+                            messages=safe_messages,
                             temperature=temp,
                         )
                         usage = _usage_to_dict(resp.usage)
@@ -167,20 +202,27 @@ class AsyncLLM:
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[LLMEvent]:
         last_error: BaseException | None = None
-        for model in self._models():
+        for idx, model in enumerate(self._models()):
+            safe_messages, redacted = self._prepare_messages(
+                messages,
+                model=model,
+                is_fallback=(idx > 0),
+            )
             for attempt in range(1, self.config.max_retries + 1):
                 emitted = False
                 with span(
                     kind="llm",
                     name="chat.completions",
-                    input={"messages": len(messages)},
+                    input={"messages": len(safe_messages)},
                     model=model,
                     attempt=attempt,
                 ) as sp:
+                    if redacted:
+                        sp.update(egress_redacted=redacted)
                     try:
                         async for event in self._stream_once(
                             model=model,
-                            messages=messages,
+                            messages=safe_messages,
                             tools=tools,
                             sp=sp,
                         ):
@@ -289,3 +331,54 @@ class _StreamAggregator:
             else None
         )
         return message, ttft
+
+
+class PolicyEnforcingLLM:
+    """通用 LLM 包装器：让离线替身与评测模型也强制经过同一份 DataEgressPolicy。"""
+
+    def __init__(
+        self,
+        inner: LLMClient,
+        *,
+        data_policy: DataEgressPolicy,
+        recipient: str,
+        purpose: DataPurpose = DataPurpose.GENERATION,
+    ) -> None:
+        self.inner = inner
+        self.data_policy = data_policy
+        self.recipient = recipient
+        self.purpose = purpose
+
+    def _sanitize(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        decision = self.data_policy.enforce(
+            messages,
+            EgressContext(
+                recipient=self.recipient,
+                purpose=self.purpose,
+            ),
+        )
+        return decision.payload
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[LLMEvent]:
+        safe_messages = self._sanitize(messages)
+        async for event in self.inner.stream_chat(
+            safe_messages,
+            tools,
+        ):
+            yield event
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+    ) -> str:
+        safe_messages = self._sanitize(messages)
+        return await self.inner.complete(
+            safe_messages,
+            temperature=temperature,
+        )

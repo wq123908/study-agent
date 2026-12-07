@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from agent.config import Config, load_config
+from agent.data_policy import DataEgressPolicy, DataPurpose
 from agent.engine import collect
 from agent.factory import build_agent
 from agent.llm.provider import LLMEvent
@@ -161,6 +162,7 @@ async def evaluate_case(
     *,
     live: bool = False,
     base_config: Config | None = None,
+    data_policy: DataEgressPolicy | None = None,
 ) -> CaseResult:
     started = time.perf_counter()
     reg = default_registry()
@@ -205,6 +207,8 @@ async def evaluate_case(
             exporters=[exporter],
             background_summary=False,
             fault_injector=fault_injector,
+            data_policy=data_policy,
+            llm_purpose=DataPurpose.EVALUATION,
         )
 
         result = await agent.chat(

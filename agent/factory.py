@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from agent.config import Config
+from agent.data_policy import DataEgressPolicy, DataPurpose
 from agent.engine.core import Agent
-from agent.llm.provider import AsyncLLM, LLMClient
+from agent.llm.provider import AsyncLLM, LLMClient, PolicyEnforcingLLM
 from agent.run_store import JsonFileRunStore, RunStore
 from agent.memory import (
     ContextWindowBuilder,
@@ -24,6 +25,7 @@ from agent.tools import (
     default_registry,
 )
 from agent.tools.executor import FaultInjector
+from agent.tools.policy import ToolPolicy
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是小助手，一个由 DeepSeek 模型驱动的中文 AI 助手。"
@@ -46,9 +48,28 @@ def build_agent(
     background_summary: bool = True,
     fault_injector: FaultInjector | None = None,
     run_store: RunStore | None = None,
+    policy: ToolPolicy | None = None,
+    data_policy: DataEgressPolicy | None = None,
+    llm_purpose: DataPurpose = DataPurpose.GENERATION,
 ) -> Agent:
-    """按配置组装完整 Agent；所有外部依赖均支持通过关键字参数替换为测试替身。"""
-    llm = llm or AsyncLLM(config)
+    """按配置组装完整 Agent；所有外部依赖与安全策略均支持统一注入。"""
+    if llm is None:
+        llm = AsyncLLM(
+            config,
+            data_policy=data_policy,
+            purpose=llm_purpose,
+        )
+    elif data_policy is not None and not isinstance(
+        llm,
+        (AsyncLLM, PolicyEnforcingLLM),
+    ):
+        prefix = "eval" if llm_purpose is DataPurpose.EVALUATION else "llm"
+        llm = PolicyEnforcingLLM(
+            llm,
+            data_policy=data_policy,
+            recipient=f"{prefix}:{config.model}",
+            purpose=llm_purpose,
+        )
     memory = MemoryManager(
         store=store or JsonFileSessionStore(config.sessions_dir),
         window=ContextWindowBuilder(max_tokens=config.context_max_tokens),
@@ -68,6 +89,8 @@ def build_agent(
         max_concurrency=config.tool_max_concurrency,
         max_output_chars=config.tool_max_output_chars,
         fault_injector=fault_injector,
+        policy=policy,
+        data_policy=data_policy,
     )
     tracer = Tracer(
         exporters

@@ -19,6 +19,7 @@ from agent.engine.events import (
     AgentEvent,
     error_event,
 )
+from agent.data_policy import DataPolicyViolationError
 from agent.engine.guardrails import LoopGuard, validate_user_input
 from agent.llm.provider import LLMClient, LLMError
 from agent.memory.manager import MemoryManager
@@ -619,6 +620,21 @@ class Agent:
             error = str(exc)
             yield error_event(
                 "run_deadline_exceeded",
+                str(exc),
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+            )
+        except DataPolicyViolationError as exc:
+            error = str(exc)
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code="data_policy_blocked",
+                    message=str(exc),
+                    trace=trace,
+                )
+            yield error_event(
+                "data_policy_blocked",
                 str(exc),
                 run_id=active_run_id,
                 trace_id=trace.trace_id,

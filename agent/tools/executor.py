@@ -9,6 +9,12 @@ from typing import Any, Callable
 
 from pydantic import ValidationError
 
+from agent.data_policy import (
+    AllowAllDataPolicy,
+    DataEgressPolicy,
+    DataPurpose,
+    EgressContext,
+)
 from agent.message import ToolCallItem
 from agent.observability.tracer import span
 from agent.tools.base import RiskLevel, ToolContext, ToolRegistry, ToolSpec
@@ -39,12 +45,14 @@ class ToolExecutor:
         max_output_chars: int = 4000,
         fault_injector: FaultInjector | None = None,
         policy: ToolPolicy | None = None,
+        data_policy: DataEgressPolicy | None = None,
     ) -> None:
         self.registry = registry
         self.default_timeout = default_timeout
         self.max_output_chars = max_output_chars
         self.fault_injector = fault_injector
         self.policy: ToolPolicy = policy or AllowAllToolPolicy()
+        self.data_policy: DataEgressPolicy = data_policy or AllowAllDataPolicy()
         self._semaphore = asyncio.Semaphore(max_concurrency)  # 限制同时执行的工具总数
 
     def authorize(
@@ -228,8 +236,35 @@ class ToolExecutor:
                 error=err,
             )
 
+        effective_ctx = ctx or ToolContext()
+        egress = self.data_policy.inspect(
+            validated,
+            EgressContext(
+                recipient=f"tool:{spec.name}",
+                purpose=DataPurpose.TOOL_CALL,
+                tenant_id=effective_ctx.tenant_id,
+                user_id=effective_ctx.user_id,
+            ),
+        )
+        if not egress.allowed:
+            err = ToolErrorDetail(
+                category=ToolErrorCategory.DATA_POLICY_BLOCKED,
+                code="data_policy_blocked",
+                message=egress.blocked_reason or f"工具 '{spec.name}' 参数被数据发送策略拦截",
+                retryable=False,
+                details={"matched_fields": egress.redacted_fields},
+            )
+            return finish(
+                content=f"[数据策略拦截] 工具 '{spec.name}' 外发参数被拒绝: {err.message}",
+                ok=False,
+                error_type="data_policy_blocked",
+                status=ToolResultStatus.FAILED,
+                error=err,
+            )
+        validated = egress.payload
+
         if spec.context_param:
-            validated[spec.context_param] = ctx or ToolContext()
+            validated[spec.context_param] = effective_ctx
 
         timeout = spec.timeout or self.default_timeout
         async with self._semaphore:
