@@ -1,6 +1,7 @@
 """异步 Agent 引擎：流式 ReAct 循环 + 事务性记忆提交 + 并发工具调度 + 死循环护栏 + 人工审批（HITL）。"""
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from pathlib import Path
@@ -28,6 +29,7 @@ from agent.execution_policy import (
 )
 from agent.engine.guardrails import LoopGuard, validate_user_input
 from agent.llm.provider import LLMClient, LLMError
+from agent.memory.knowledge import AccessScope
 from agent.memory.manager import MemoryManager
 from agent.memory.store import InvalidSessionId
 from agent.message import ASSISTANT, TOOL, USER, Message, ToolCallItem
@@ -116,6 +118,7 @@ class Agent:
         self.agent_id = agent_id
         self.agent_version = agent_version
         self.config_hash = config_hash
+        self._run_sources: dict[str, list[dict[str, Any]]] = {}
 
     # ================================================================== 底层原子零件
     async def _call_llm(
@@ -128,6 +131,8 @@ class Agent:
         *,
         token: CancellationToken | None = None,
         tracker: BudgetTracker | None = None,
+        run_id: str | None = None,
+        access_scope: AccessScope | None = None,
     ) -> AsyncIterator[AgentEvent | Message]:
         if token is not None:
             token.check()
@@ -138,6 +143,11 @@ class Agent:
             working,
             self.system_prompt,
             query,
+            access_scope=access_scope,
+        )
+        self._record_context_sources(
+            run_id,
+            bundle.sources,
         )
         messages = bundle.messages
         if extra_notice:
@@ -412,6 +422,47 @@ class Agent:
     # ================================================================== 运行生命周期（V2.0）
     async def get_run(self, run_id: str) -> RunRecord | None:
         return await self.run_store.load(run_id)
+
+    def _record_context_sources(
+        self,
+        run_id: str | None,
+        sources: list[Any],
+    ) -> None:
+        if not sources:
+            return
+        records = [s.to_record() for s in sources]
+        if run_id is not None:
+            bucket = self._run_sources.setdefault(
+                run_id,
+                [],
+            )
+            seen = {
+                (r["layer"], r["source_id"], r["item_id"], r["status"])
+                for r in bucket
+            }
+            for rec in records:
+                key = (rec["layer"], rec["source_id"], rec["item_id"], rec["status"])
+                if key not in seen:
+                    seen.add(key)
+                    bucket.append(rec)
+        if (tr := current_trace()) is not None:
+            existing: list[dict[str, Any]] = tr.attributes.setdefault(
+                "context_sources",
+                [],
+            )
+            seen_tr = {
+                (r["layer"], r["source_id"], r["item_id"], r["status"])
+                for r in existing
+            }
+            for rec in records:
+                key = (rec["layer"], rec["source_id"], rec["item_id"], rec["status"])
+                if key not in seen_tr:
+                    seen_tr.add(key)
+                    existing.append(rec)
+
+    def get_run_sources(self, run_id: str) -> list[dict[str, Any]]:
+        """查询指定运行实际注入模型上下文的全部来源记录（深拷贝）。"""
+        return copy.deepcopy(self._run_sources.get(run_id, []))
 
     async def list_runs(self, session_id: str) -> list[RunRecord]:
         return await self.run_store.list_by_session(session_id)
@@ -963,6 +1014,7 @@ class Agent:
             invocation_source="direct",
         )
         tools = self.executor.openai_schemas(ctx=loop_ctx)
+        access_scope = AccessScope.from_tool_context(loop_ctx)
         step = start_step - 1
         for step in range(start_step, self.max_steps + 1):
 
@@ -995,6 +1047,8 @@ class Agent:
                     tools,
                     token=token,
                     tracker=tracker,
+                    run_id=run_id,
+                    access_scope=access_scope,
                 ):
                     if isinstance(event, Message):
                         assistant = event
@@ -1116,6 +1170,8 @@ class Agent:
                 extra_notice=FINALIZE_NOTICE,
                 token=token,
                 tracker=tracker,
+                run_id=run_id,
+                access_scope=access_scope,
             ):
                 if isinstance(event, Message):
                     assistant = event

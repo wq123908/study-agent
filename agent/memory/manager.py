@@ -14,17 +14,27 @@ from agent.memory.window import ContextWindowBuilder
 from agent.message import SYSTEM, Message
 from agent.observability.tracer import span
 from agent.state import SessionState
+from agent.memory.knowledge import (
+    AccessScope,
+    ContextSourceRef,
+    KnowledgePolicy,
+    KnowledgeStore,
+    select_knowledge,
+)
 
 logger = logging.getLogger(__name__)
 
 @dataclass
 class ContextBundle:
-    """组装完成、可直接发给大模型的上下文打包结果。"""
+    """组装完成、可直接发给大模型的上下文打包结果（含来源溯源与排除审计）。"""
 
     messages: list[dict[str, Any]]
     window_start: int
     tokens: int
     facts: list[str] = field(default_factory=list)
+    knowledge_items: list[str] = field(default_factory=list)
+    sources: list[ContextSourceRef] = field(default_factory=list)
+    excluded_sources: list[ContextSourceRef] = field(default_factory=list)
 
 class MemoryManager:
     """记忆大管家：统一协调 L1 窗口存储、L2 滚动摘要与 L3 长期记忆。"""
@@ -38,6 +48,8 @@ class MemoryManager:
         summary_trigger_tokens: int = 1500,
         long_term_top_k: int = 3,
         background_summary: bool = True,
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_policy: KnowledgePolicy | None = None,
     ) -> None:
         self.store = store
         self.window = window
@@ -48,6 +60,8 @@ class MemoryManager:
         self.background_summary = background_summary
         self._locks: dict[str, asyncio.Lock] = {}   # 按 session_id 隔离的单会话锁
         self._tasks: set[asyncio.Task] = set()      # 强引用集合，防止后台任务被 GC 回收
+        self.knowledge_store = knowledge_store
+        self.knowledge_policy = knowledge_policy or KnowledgePolicy()
 
     def lock(self, session_id: str) -> asyncio.Lock:
         return self._locks.setdefault(
@@ -94,6 +108,9 @@ class MemoryManager:
         working: list[Message],
         system_prompt: str,
         query: str = "",
+        *,
+        access_scope: AccessScope | None = None,
+        now: float | None = None,
     ) -> ContextBundle:
         with span(
             "memory",
@@ -101,10 +118,25 @@ class MemoryManager:
             input={"messages": len(working)},
         ) as sp:
             system_text = system_prompt
-            if state.summary:
+            sources: list[ContextSourceRef] = []
+            excluded_sources: list[ContextSourceRef] = []
+            policy = self.knowledge_policy
+
+            if state.summary and policy.include_l2_summary:
                 system_text += f"\n\n【早期对话摘要】\n{state.summary}"
+                sources.append(
+                    ContextSourceRef(
+                        layer="L2_SUMMARY",
+                        source_id=f"session:{state.session_id}:summary",
+                        kind="memory_l2",
+                        title="早期对话滚动摘要",
+                        version=f"upto_{state.summarized_upto}",
+                        tokens=count_text_tokens(state.summary),
+                    )
+                )
+
             facts: list[str] = []
-            if self.long_term is not None:
+            if self.long_term is not None and policy.include_l3_facts:
                 facts = self.long_term.search(
                     state.user_id,
                     query,
@@ -113,10 +145,38 @@ class MemoryManager:
                 if facts:
                     facts_block = "\n".join(f"- {f}" for f in facts)
                     system_text += f"\n\n【关于该用户的长期记忆】\n{facts_block}"
+                    for idx, fact_text in enumerate(facts):
+                        sources.append(
+                            ContextSourceRef(
+                                layer="L3_FACT",
+                                source_id=f"user:{state.user_id}:fact",
+                                item_id=f"l3_{idx}",
+                                kind="memory_l3",
+                                title=fact_text[:40],
+                                tokens=count_text_tokens(fact_text),
+                            )
+                        )
 
-            # 提前扣除 System + L2 摘要 + L3 事实的占位 Token，再让 L1 窗口填满剩余预算
+            knowledge_items: list[str] = []
+            if self.knowledge_store is not None:
+                effective_scope = access_scope or AccessScope(user_id=state.user_id)
+                selection = select_knowledge(
+                    self.knowledge_store,
+                    query,
+                    requester=effective_scope,
+                    policy=policy,
+                    now=now,
+                )
+                if selection.selected:
+                    knowledge_items = [e.rendered_text for e in selection.selected]
+                    knowledge_block = "\n".join(knowledge_items)
+                    system_text += f"\n\n【参考知识（含来源）】\n{knowledge_block}"
+                    sources.extend(e.ref for e in selection.selected)
+                excluded_sources.extend(selection.excluded)
+
+            # 提前扣除 System + L2 摘要 + L3 事实 + 知识块的占位 Token，再让 L1 窗口填满剩余预算
             reserved = count_text_tokens(system_text) + 4
-            selection = self.window.select(
+            selection_win = self.window.select(
                 working,
                 reserved_tokens=reserved,
             )
@@ -125,22 +185,27 @@ class MemoryManager:
                     "role": SYSTEM,
                     "content": system_text,
                 }
-            ] + [m.to_dict() for m in selection.messages]
-            tokens = reserved + selection.tokens
+            ] + [m.to_dict() for m in selection_win.messages]
+            tokens = reserved + selection_win.tokens
             sp.update(
                 output={"sent_messages": len(messages)},
-                window_start=selection.start,
+                window_start=selection_win.start,
                 tokens=tokens,
                 facts=len(facts),
-                has_summary=bool(state.summary),
+                knowledge=len(knowledge_items),
+                excluded_knowledge=len(excluded_sources),
+                sources=len(sources),
+                has_summary=bool(state.summary and policy.include_l2_summary),
             )
         return ContextBundle(
             messages=messages,
-            window_start=selection.start,
+            window_start=selection_win.start,
             tokens=tokens,
             facts=facts,
+            knowledge_items=knowledge_items,
+            sources=sources,
+            excluded_sources=excluded_sources,
         )
-    
     # ------------------------------------------------------------------ L2 摘要
     def _pending_summary_range(
         self,

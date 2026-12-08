@@ -12,6 +12,8 @@ from agent.run_store import JsonFileRunStore, RunStore
 from agent.memory import (
     ContextWindowBuilder,
     JsonFileSessionStore,
+    KnowledgePolicy,
+    KnowledgeStore,
     LongTermMemory,
     MemoryManager,
     SessionStore,
@@ -71,6 +73,8 @@ def build_agent(
     config_hash: str | None = None,
     capability_registry: ModelCapabilityRegistry | None = None,
     allow_unknown_model: bool = True,
+    knowledge_store: KnowledgeStore | None = None,
+    knowledge_policy: KnowledgePolicy | None = None,
 ) -> Agent:
     """按配置组装完整 Agent；所有外部依赖与安全/执行/回执策略均支持统一注入。"""
     if llm is None:
@@ -104,6 +108,8 @@ def build_agent(
         summary_trigger_tokens=config.summary_trigger_tokens,
         long_term_top_k=config.long_term_top_k,
         background_summary=background_summary,
+        knowledge_store=knowledge_store,
+        knowledge_policy=knowledge_policy,
     )
     executor = ToolExecutor(
         registry or default_registry(),
@@ -163,6 +169,8 @@ def build_agent_from_spec(
     capability_registry: ModelCapabilityRegistry | None = None,
     validate_capabilities: bool | None = None,
     allow_unknown_model: bool = False,
+    knowledge_store: KnowledgeStore | None = None,
+    knowledge_policy: KnowledgePolicy | None = None,
 ) -> Agent:
     """按 AgentSpec 装配运行实例：不修改原 config，工具策略按 AND 交集叠加。"""
     effective_config = replace(
@@ -254,4 +262,6 @@ def build_agent_from_spec(
         config_hash=spec.config_hash,
         capability_registry=active_cap_registry,
         allow_unknown_model=allow_unknown_model,
+        knowledge_store=knowledge_store,
+        knowledge_policy=knowledge_policy,
     )

@@ -1,6 +1,6 @@
 # 阶段 16 学习记录
 
-阶段主题为 **Agent 定义、上下文与编排**。文档创建于 2026-12-08，当前状态为 **🔄 进行中（16.1–16.2 已完成，下一步进入 16.3 上下文与知识接口）**。
+阶段主题为 **Agent 定义、上下文与编排**。文档创建于 2026-12-08，当前状态为 **🔄 进行中（16.1–16.3 已完成，待开始 16.4 通用扩展点）**。
 
 ## 目标与全局位置
 
@@ -23,8 +23,8 @@ Config（环境层） + AgentSpec（16.1 定义与配置版本）
 | 环节 | 主题 | 状态 | 实际提交 |
 | --- | --- | --- | --- |
 | 16.1 | Agent 定义与配置版本 | ✅ 已完成 | `fc2c294` |
-| 16.2 | 模型能力匹配 | ✅ 已完成 | `study(stage-16.2)` |
-| 16.3 | 上下文与知识接口 | ⏳ 待开始 | 待提交 |
+| 16.2 | 模型能力匹配 | ✅ 已完成 | `debae0d` |
+| 16.3 | 上下文与知识接口 | ✅ 已完成 | 待补录 |
 | 16.4 | 通用扩展点 | ⏳ 待开始 | 待提交 |
 | 16.5 | Workflow 与 ReAct 组合 | ⏳ 待开始 | 待提交 |
 | 16.6 | 定义与编排联验 | ⏳ 待开始 | 待提交 |
@@ -98,4 +98,49 @@ Config（环境层） + AgentSpec（16.1 定义与配置版本）
 | 问题与修复 | ① `factory.py:237` 将 `registry=registry` 改为复用 `registry=tool_registry`；② 同步修复既有用例 `tests/test_tool_policies.py:899` 在途取消 20ms 超时竞态（`lock_spec.timeout = 0.5`，单独提交） |
 | 掌握情况 | 已掌握模型能力档案（精确/最长前缀匹配）、从 `AgentSpec` 自动推导能力需求、主备模型对等校验（防故障切换破契约）、启动期与调用前双重门禁拦截 |
 | 下一步 | 进入 **16.3 上下文与知识接口**（在 L1/L2/L3 上接来源、访问范围、有效期、撤回与预算） |
-| 提交号与学习时长 | `study(stage-16.2)`；2026-12-08 预习 `13:08 ~ 13:20`（12m）+ 编码验收 `13:20 ~ 13:30`（10m） |
+| 提交号与学习时长 | `debae0d`；2026-12-08 预习 `13:08 ~ 13:20`（12m）+ 编码验收 `13:20 ~ 13:30`（10m） |
+
+---
+
+## 16.3 上下文与知识接口
+
+### 模块设计与改动文件
+
+- **新增 `agent/memory/knowledge.py`**：
+  - `LifecycleHandling`（`EXCLUDE` / `ANNOTATE` / `FAIL`）：过期与撤回条目的可配置处理策略
+  - `KnowledgeSource`（不可变来源标识：`source_id`、`kind`、`title`、`uri`、`version`）
+  - `AccessScope`（访问范围：`tenant_id`、`user_id`、`roles`、`namespaces`，支持 `allows(requester)` 严格隔离判定）
+  - `KnowledgeItem`（含 `item_id`、`content`、`source`、`scope`、`created_at`、`expires_at`、`revoked`、`revoked_at`、`revoke_reason`、`metadata`，支持 `to_record`/`from_record`、`is_expired(now)`）
+  - `ContextSourceRef`（本次上下文实际采用/排除的来源审计记录，统一覆盖 `L2_SUMMARY`、`L3_FACT`、`KNOWLEDGE`）
+  - `KnowledgePolicy`（`expired_handling`、`revoked_handling`、`max_items`、`max_tokens`、`include_l2_summary`、`include_l3_facts`）
+  - `KnowledgeError`（`FAIL` 策略命中过期/撤回条目时抛出）
+  - `KnowledgeStore` 协议与 `InMemoryKnowledgeStore`（线程安全、支持 `add`/`get`/`revoke`/`delete`/`list_items`/`search`，复用 `tokenize()` BM25 排序）
+  - `select_knowledge()`：统一执行访问范围过滤 → 过期/撤回策略处理 → Token & 条数预算裁剪，返回 `KnowledgeSelection(selected, excluded, tokens_used)`
+- **更新 `agent/memory/manager.py` 与 `agent/memory/__init__.py`**：
+  - `ContextBundle` 新增 `sources: list[ContextSourceRef]`、`excluded_sources: list[ContextSourceRef]`、`knowledge_items: list[str]`
+  - `MemoryManager` 接入可选 `knowledge_store`、`knowledge_policy`；`build_context()` 支持可选 `access_scope` 与 `now` 参数，统一记录 L2 摘要、L3 事实与知识库来源引用，并在 Token 预算内注入系统提示词
+- **更新 `agent/engine/core.py` 与 `agent/factory.py`**：
+  - `Agent` 透传 `ToolContext` 构造的 `AccessScope` 给 `memory.build_context()`，按 `run_id` 记录本次实际引用的 `sources`（提供 `get_run_sources(run_id)`，同时写入 `Trace.attributes["context_sources"]`）
+  - `build_agent()` / `build_agent_from_spec()` 支持注入 `knowledge_store` / `knowledge_policy`
+
+### 预期验收
+
+- 访问范围隔离：不同租户/角色/用户/命名空间的知识条目互不可见。
+- 过期与撤回策略：
+  - `EXCLUDE`：自动剔除过期与已撤回条目并记入 `excluded_sources`（含原因 `expired`/`revoked`）；
+  - `ANNOTATE`：保留并在注入文本中显式标注 `[已过期]` / `[已撤回]`；
+  - `FAIL`：命中过期或已撤回条目时抛出 `KnowledgeError`。
+- 预算裁剪：超出 `max_tokens` 或 `max_items` 时按相关度截断并记入 `excluded_sources`（原因 `budget_exceeded`）。
+- 端到端来源查询：`Agent.chat()` 完成后可通过 `agent.get_run_sources(run_id)`、`Trace.attributes["context_sources"]` 与 `ContextBundle.sources` 查到本次实际注入的全部来源（含 L2/L3/知识库），且 `92 passed` 全量回归通过。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 16.3 全部验收通过 |
+| 实际改动文件 | `agent/memory/knowledge.py`（新增 `LifecycleHandling`、`KnowledgeError`、`KnowledgeSource`、`AccessScope`、`KnowledgeItem`、`ContextSourceRef`、`KnowledgePolicy`、`ScoredKnowledge`、`SelectedKnowledgeEntry`、`KnowledgeSelection`、`KnowledgeStore`、`InMemoryKnowledgeStore`、`select_knowledge`）、`agent/memory/manager.py`（`ContextBundle` 新增 `knowledge_items`/`sources`/`excluded_sources`；`MemoryManager` 接入 `knowledge_store`/`knowledge_policy` 与 `build_context(..., access_scope, now)`）、`agent/memory/__init__.py`（导入并补齐 `__all__` 13 个符号）、`agent/engine/core.py`（`_run_sources`、`_record_context_sources`、`get_run_sources`、`Trace.attributes["context_sources"]` 双写去重、`_run_loop` 两处 `_call_llm` 透传 `run_id` 与 `access_scope`）、`agent/factory.py`（`build_agent()` 与 `build_agent_from_spec()` 透传 `knowledge_store`/`knowledge_policy`） |
+| 实际命令与输出 | `missing_all: []`<br>`created_at_zero_preserved: True`<br>`1_exclude_and_scope_ok: True`<br>`2_annotate_ok: True`<br>`3_fail_and_isolation_ok: True \| caught: ['knowledge_revoked', 'knowledge_expired']`<br>`4_factory_and_sources_ok: True`（含 `build_agent` / `build_agent_from_spec` 注入、`L3_FACT` + `KNOWLEDGE` 双层来源、`max_items=1` 裁剪、`Trace.attributes["context_sources"]` 与 `get_run_sources()` 一致）<br>`py -m pytest -q` → **`92 passed in 2.97s`** |
+| 问题与修复 | 审查补齐 2 处遗漏 + 2 处细节（经用户授权代为修改）：① `agent/factory.py` 补齐 `KnowledgeStore`/`KnowledgePolicy` 导入及 `build_agent()` / `build_agent_from_spec()` 透传；② `agent/memory/__init__.py` `__all__` 补列 13 个新增符号；③ `agent/memory/knowledge.py:267` 修复 `created_at=0.0` 被 `or time.time()` 覆盖；④ `agent/engine/core.py` 将 `import copy` 移至标准库导入区并删除多余空行 |
+| 掌握情况 | 已掌握 `scope -> revoked -> expired -> budget` 固定知识治理顺序（防止跨租户失效条目触发 `FAIL`/`ANNOTATE` 探测）、`EXCLUDE`/`ANNOTATE`/`FAIL` 三种失效策略、`InMemoryKnowledgeStore` 线程安全 BM25 与 `revoke_source` 批量撤回、L2/L3/知识库统一 `ContextSourceRef` 溯源与深拷贝隔离 |
+| 下一步 | 进入 **16.4 通用扩展点**（模型 / 工具 / 任务生命周期 Hook 协议，支持 `fail_closed` 与 `fail_open`） |
+| 提交号与学习时长 | 待补录；2026-12-08 预习 `13:30 ~ 13:51`（21m）+ 编码验收 `13:51 ~ 14:08`（17m） |
