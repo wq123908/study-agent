@@ -896,7 +896,10 @@ async def test_write_timeout_cross_restart_reconcile_preserves_once_write(
     assert r3.ok is True and r3.replayed is True
     assert wms["writes"] == 1
 
-    # 在途取消：先落 UNKNOWN，再对账收敛
+    # 在途取消：先落 UNKNOWN，再对账收敛（放宽超时，避免与 20ms 取消任务在 Windows 下发生竞态）
+    lock_spec = reg.get("wms_lock")
+    assert lock_spec is not None
+    lock_spec.timeout = 0.5
     tok = CancellationToken("run_wms_cancel")
     ctx_c = ToolContext(
         run_id="run_wms_cancel",
