@@ -1,6 +1,8 @@
 """组装工厂：根据 Config 一站式构建 Agent（CLI / API / 评测共用）。"""
 from __future__ import annotations
+from dataclasses import replace
 
+from agent.agent_spec import AgentSpec, CompositeToolPolicy
 from agent.config import Config
 from agent.data_policy import DataEgressPolicy, DataPurpose
 from agent.engine.core import Agent
@@ -57,6 +59,10 @@ def build_agent(
     retry_policy: RetryPolicy | None = None,
     default_budget: RunBudget | None = None,
     receipt_store: ActionReceiptStore | None = None,
+    name: str = "小助手",
+    agent_id: str | None = None,
+    agent_version: str | None = None,
+    config_hash: str | None = None,
 ) -> Agent:
     """按配置组装完整 Agent；所有外部依赖与安全/执行/回执策略均支持统一注入。"""
     if llm is None:
@@ -114,10 +120,97 @@ def build_agent(
         memory=memory,
         executor=executor,
         system_prompt=system_prompt,
+        name=name,
         max_steps=config.max_steps,
         max_input_chars=config.max_input_chars,
         tracer=tracer,
         workspace_dir=config.workspace_dir,
         run_store=run_store or JsonFileRunStore(config.runs_dir),
         default_budget=default_budget,
+        agent_id=agent_id,
+        agent_version=agent_version,
+        config_hash=config_hash,
+    )
+    
+def build_agent_from_spec(
+    config: Config,
+    spec: AgentSpec,
+    *,
+    llm: LLMClient | None = None,
+    registry: ToolRegistry | None = None,
+    store: SessionStore | None = None,
+    long_term: LongTermMemory | None = None,
+    exporters: list[TraceExporter] | None = None,
+    background_summary: bool = True,
+    fault_injector: FaultInjector | None = None,
+    run_store: RunStore | None = None,
+    policy: ToolPolicy | None = None,
+    data_policy: DataEgressPolicy | None = None,
+    llm_purpose: DataPurpose = DataPurpose.GENERATION,
+    retry_policy: RetryPolicy | None = None,
+    default_budget: RunBudget | None = None,
+    receipt_store: ActionReceiptStore | None = None,
+) -> Agent:
+    """按 AgentSpec 装配运行实例：不修改原 config，工具策略按 AND 交集叠加。"""
+    effective_config = replace(
+        config,
+        model=spec.model if spec.model is not None else config.model,
+        fallback_model=(
+            spec.fallback_model
+            if spec.fallback_model is not None
+            else config.fallback_model
+        ),
+        temperature=(
+            spec.temperature
+            if spec.temperature is not None
+            else config.temperature
+        ),
+        max_steps=(
+            spec.max_steps
+            if spec.max_steps is not None
+            else config.max_steps
+        ),
+        max_input_chars=(
+            spec.max_input_chars
+            if spec.max_input_chars is not None
+            else config.max_input_chars
+        ),
+        tool_timeout=(
+            spec.tool_timeout
+            if spec.tool_timeout is not None
+            else config.tool_timeout
+        ),
+    ).validate()
+
+    merged_policy = CompositeToolPolicy.merge(
+        spec.to_tool_policy(),
+        policy,
+    )
+    effective_retry = (
+        retry_policy if retry_policy is not None else spec.retry_policy
+    )
+    effective_budget = (
+        default_budget if default_budget is not None else spec.default_budget
+    )
+    return build_agent(
+        effective_config,
+        llm=llm,
+        registry=registry,
+        store=store,
+        long_term=long_term,
+        exporters=exporters,
+        system_prompt=spec.system_prompt,
+        name=spec.name,
+        background_summary=background_summary,
+        fault_injector=fault_injector,
+        run_store=run_store,
+        policy=merged_policy,
+        data_policy=data_policy,
+        llm_purpose=llm_purpose,
+        retry_policy=effective_retry,
+        default_budget=effective_budget,
+        receipt_store=receipt_store,
+        agent_id=spec.agent_id,
+        agent_version=spec.version,
+        config_hash=spec.config_hash,
     )

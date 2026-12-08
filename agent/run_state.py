@@ -57,6 +57,16 @@ def _clean_trace_ids(raw_ids: Any) -> list[str]:
             cleaned.append(tid)
     return cleaned
 
+def _clean_optional_str(
+    value: Any,
+    key: str,
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"运行记录的 {key} 必须是非空字符串或 None")
+    return value.strip()
+
 class RunPhase(str, Enum):
     """一次任务执行的生命周期阶段（与 SessionState.RunStatus 并列演进）。"""
 
@@ -83,6 +93,9 @@ class RunRecord:
     pending_wait: dict[str, Any] | None = None
     deadline_at: float | None = None
     checkpoint: dict[str, Any] | None = None
+    agent_id: str | None = None
+    agent_version: str | None = None
+    config_hash: str | None = None
 
 
     def __post_init__(self) -> None:
@@ -122,6 +135,18 @@ class RunRecord:
             if not isinstance(self.checkpoint, dict):
                 raise ValueError("checkpoint 必须是字典对象或 None")
             self.checkpoint = copy.deepcopy(self.checkpoint)
+        self.agent_id = _clean_optional_str(
+            self.agent_id,
+            "agent_id",
+        )
+        self.agent_version = _clean_optional_str(
+            self.agent_version,
+            "agent_version",
+        )
+        self.config_hash = _clean_optional_str(
+            self.config_hash,
+            "config_hash",
+        )
 
     @property
     def is_terminal(self) -> bool:
@@ -160,6 +185,9 @@ class RunRecord:
                 if self.checkpoint is not None
                 else None
             ),
+            "agent_id": self.agent_id,
+            "agent_version": self.agent_version,
+            "config_hash": self.config_hash,
         }
 
     @classmethod
@@ -214,6 +242,18 @@ class RunRecord:
         raw_checkpoint = raw.get("checkpoint")
         if raw_checkpoint is not None and not isinstance(raw_checkpoint, dict):
             raise ValueError("运行记录的 checkpoint 必须是字典对象或 None")
+        agent_id = _clean_optional_str(
+            raw.get("agent_id"),
+            "agent_id",
+        )
+        agent_version = _clean_optional_str(
+            raw.get("agent_version"),
+            "agent_version",
+        )
+        config_hash = _clean_optional_str(
+            raw.get("config_hash"),
+            "config_hash",
+        )
         raw_version = raw.get(
             "version",
             RUN_RECORD_VERSION,
@@ -245,5 +285,8 @@ class RunRecord:
                 copy.deepcopy(raw_checkpoint)
                 if raw_checkpoint is not None
                 else None
-            ),             
+            ),     
+            agent_id=agent_id,
+            agent_version=agent_version,
+            config_hash=config_hash,        
         )          

@@ -162,18 +162,27 @@ class RunLifecycle:
         run_id: str | None = None,
         deadline_at: float | None = None,
         trace: Trace | None = None,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        config_hash: str | None = None,
     ) -> RunRecord:
-        """创建一条处于 CREATED 阶段的新运行并持久化。"""
+        """创建一条处于 CREATED 阶段的新运行并持久化（冻结写入配置版本）。"""
         if run_id is not None:
             record = RunRecord(
                 session_id=session_id,
                 run_id=run_id,
                 deadline_at=deadline_at,
+                agent_id=agent_id,
+                agent_version=agent_version,
+                config_hash=config_hash,
             )
         else:
             record = RunRecord(
                 session_id=session_id,
                 deadline_at=deadline_at,
+                agent_id=agent_id,
+                agent_version=agent_version,
+                config_hash=config_hash,
             )
         if trace is not None:
             bind_trace(

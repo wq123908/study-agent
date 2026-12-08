@@ -91,6 +91,9 @@ class Agent:
         workspace_dir: str | Path | None = None,
         run_store: RunStore | None = None,
         default_budget: RunBudget | None = None,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        config_hash: str | None = None,
     ) -> None:
         self.llm = llm
         self.memory = memory
@@ -110,6 +113,9 @@ class Agent:
             self.run_lifecycle,
             wait_manager=self.run_wait,
         )
+        self.agent_id = agent_id
+        self.agent_version = agent_version
+        self.config_hash = config_hash
 
     # ================================================================== 底层原子零件
     async def _call_llm(
@@ -516,6 +522,12 @@ class Agent:
             user_id=user_id,
             input=trace_input,
         )
+        if self.agent_id is not None:
+            trace.attributes["agent_id"] = self.agent_id
+        if self.agent_version is not None:
+            trace.attributes["agent_version"] = self.agent_version
+        if self.config_hash is not None:
+            trace.attributes["config_hash"] = self.config_hash
         tokens = activate_trace(trace)
         self._running.add(session_id)
         error: str | None = None
@@ -532,6 +544,9 @@ class Agent:
                     "trace_id": trace.trace_id,
                     "session_id": session_id,
                     "run_id": rid,
+                    "agent_id": self.agent_id,
+                    "agent_version": self.agent_version,
+                    "config_hash": self.config_hash,
                 },
             )
             async for event in body_fn(
@@ -568,7 +583,32 @@ class Agent:
                     run_id,
                     resume_input,
                     trace=trace,
-                ) as (_, tok):
+                ) as (outcome, tok):
+                    origin = outcome.record
+                    if origin.agent_id is not None:
+                        trace.attributes["origin_agent_id"] = origin.agent_id
+                    if origin.agent_version is not None:
+                        trace.attributes["origin_agent_version"] = origin.agent_version
+                    if origin.config_hash is not None:
+                        trace.attributes["origin_config_hash"] = origin.config_hash
+                    if (
+                        (origin.config_hash is not None or self.config_hash is not None)
+                        and origin.config_hash != self.config_hash
+                    ):
+                        trace.attributes["config_version_changed"] = True
+                        trace.attributes["resumed_agent_id"] = self.agent_id
+                        trace.attributes["resumed_agent_version"] = self.agent_version
+                        trace.attributes["resumed_config_hash"] = self.config_hash
+                        logger.warning(
+                            "运行 %s 跨版本恢复: 原始=%s@%s(%s), 当前=%s@%s(%s)",
+                            run_id,
+                            origin.agent_id,
+                            origin.agent_version,
+                            origin.config_hash,
+                            self.agent_id,
+                            self.agent_version,
+                            self.config_hash,
+                        )
                     async for ev in _consume(
                         run_id,
                         tok,
@@ -599,6 +639,9 @@ class Agent:
                     session_id,
                     deadline_at=deadline_at,
                     trace=trace,
+                    agent_id=self.agent_id,
+                    agent_version=self.agent_version,
+                    config_hash=self.config_hash,
                 )
                 active_run_id = rec.run_id
                 async with self.run_controller.acquire(
