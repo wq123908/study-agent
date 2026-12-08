@@ -1,6 +1,6 @@
 # 阶段 16 学习记录
 
-阶段主题为 **Agent 定义、上下文与编排**。文档创建于 2026-12-08，当前状态为 **🔄 进行中（16.1 已验收通过，下一步进入 16.2 模型能力匹配）**。
+阶段主题为 **Agent 定义、上下文与编排**。文档创建于 2026-12-08，当前状态为 **🔄 进行中（16.1–16.2 已完成，下一步进入 16.3 上下文与知识接口）**。
 
 ## 目标与全局位置
 
@@ -22,8 +22,8 @@ Config（环境层） + AgentSpec（16.1 定义与配置版本）
 
 | 环节 | 主题 | 状态 | 实际提交 |
 | --- | --- | --- | --- |
-| 16.1 | Agent 定义与配置版本 | ✅ 已完成 | `study(stage-16.1)` |
-| 16.2 | 模型能力匹配 | ⏳ 待开始 | 待提交 |
+| 16.1 | Agent 定义与配置版本 | ✅ 已完成 | `fc2c294` |
+| 16.2 | 模型能力匹配 | ✅ 已完成 | `study(stage-16.2)` |
 | 16.3 | 上下文与知识接口 | ⏳ 待开始 | 待提交 |
 | 16.4 | 通用扩展点 | ⏳ 待开始 | 待提交 |
 | 16.5 | Workflow 与 ReAct 组合 | ⏳ 待开始 | 待提交 |
@@ -62,4 +62,40 @@ Config（环境层） + AgentSpec（16.1 定义与配置版本）
 | 问题与修复 | 初次审查发现 4 处遗漏/错位：① `run_state.py` 漏声明 3 个 dataclass 字段；② `factory.py` 的 `return Agent(...)` 漏传 4 个参数；③ `core.py` 中 `RUN_START` 粘贴至循环末尾导致重复发出；④ `core.py` 恢复/新建分支未接线。修复后 3 项专项验收全部一次通过 |
 | 掌握情况 | 已掌握环境配置与角色定义解耦、规范化 JSON SHA-256 配置指纹防篡改、`AgentCatalog` 同版本冲突拦截、`CompositeToolPolicy` 策略 AND 交集及跨版本审批恢复的出生版本冻结机制 |
 | 下一步 | 进入 **16.2 模型能力匹配**（主/备模型流式、工具调用、结构化输出、思考链与上下文窗口校验） |
-| 提交号与学习时长 | `study(stage-16.1)`；2026-12-08 编码 `12:46 ~ 13:08`（22 分钟；上午架构讨论另行汇总于 `time_log.md`） |
+| 提交号与学习时长 | `fc2c294`；2026-12-08 编码 `12:46 ~ 13:08`（22 分钟；上午架构讨论另行汇总于 `time_log.md`） |
+
+---
+
+## 16.2 模型能力匹配
+
+### 模块设计与改动文件
+
+- **新增 `agent/llm/capabilities.py`**：
+  - `ModelCapability` 枚举（`streaming` / `tool_calling` / `structured_output` / `reasoning` / `system_prompt` / `json_mode`）
+  - `ModelProfile`（不可变能力档案，含布尔能力、`max_context_tokens`、`max_output_tokens`、`extra_capabilities`、`to_record`/`from_record`）
+  - `CapabilityRequirements`（`required` / `preferred` / `min_context_tokens` / `require_fallback_parity`，含 `from_agent_spec()` 自动推导）
+  - `CompatibilityIssue` / `CompatibilityReport`（区分 `error` 与 `warning`，支持 `raise_for_incompatible()`）
+  - `ModelCapabilityRegistry`（精确 + 最长前缀匹配、`check_model`、`check_pair`、`validate_pair`）与 `default_capability_registry()`
+  - 异常：`ModelCapabilityError`、`UnknownModelCapabilitiesError`
+- **更新 `agent/llm/provider.py`**：`AsyncLLM` 支持可选 `capability_registry` 与 `allow_unknown_model`，`stream_chat()` 调用前校验 `streaming` 与 `tool_calling`，并提供 `validate_models()` 显式预检。
+- **更新 `agent/llm/__init__.py`**：统一导出能力模型、注册表与异常。
+- **更新 `agent/factory.py`**：`build_agent()` 透传 `capability_registry`；`build_agent_from_spec()` 支持装配前自动校验主备模型与上下文窗口，不兼容组合在启动前快速失败。
+
+### 预期验收
+
+- 精确匹配与最长前缀匹配均能解析 `ModelProfile`；`ModelProfile` JSON 往返一致。
+- 合法替换主/备模型（均满足 `streaming`、`tool_calling`、`structured_output` 与窗口）后，装配与运行保持同一任务契约。
+- 主模型缺能力、备用模型缺 `tool_calling`/`structured_output`、上下文窗口不足、以及严格模式下未知模型，均在装配前抛出 `ModelCapabilityError` 并给出结构化 `issues`（缺失 `preferred` 仅产出 `warning` 不阻断）。
+- `AsyncLLM.stream_chat()` 在绑定 `capability_registry` 后，调用前拦截不支持 `tool_calling`/`streaming` 的模型且不发出底层 SDK 请求。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 16.2 全部验收通过 |
+| 实际改动文件 | `agent/llm/capabilities.py`（新增 `ModelCapability`、`ModelProfile`、`CapabilityRequirements`、`CompatibilityIssue`、`CompatibilityReport`、`ModelCapabilityRegistry`、`default_capability_registry`、`ModelCapabilityError`、`UnknownModelCapabilitiesError`）、`agent/llm/provider.py`（`AsyncLLM` 绑定 `capability_registry`、`validate_models()` 与调用前门禁 `_check_call_capabilities()`）、`agent/llm/__init__.py`（补齐导出）、`agent/factory.py`（`build_agent()` 透传与 `build_agent_from_spec()` 装配前主备模型校验） |
+| 实际命令与输出 | `1_registry_and_roundtrip_ok: True`<br>`2_valid_swap_and_warning_ok: True`<br>`3_startup_blocked: ['primary_no_tools', 'fallback_no_tools', 'primary_no_structured', 'fallback_small_window', 'unknown_model_strict']`<br>`4_call_gate_ok: True \| blocked: ['call_no_tools', 'call_no_stream']`<br>`factory_recheck_ok: True`<br>`py -m pytest -q` → **`92 passed in 3.16s`** |
+| 问题与修复 | ① `factory.py:237` 将 `registry=registry` 改为复用 `registry=tool_registry`；② 同步修复既有用例 `tests/test_tool_policies.py:899` 在途取消 20ms 超时竞态（`lock_spec.timeout = 0.5`，单独提交） |
+| 掌握情况 | 已掌握模型能力档案（精确/最长前缀匹配）、从 `AgentSpec` 自动推导能力需求、主备模型对等校验（防故障切换破契约）、启动期与调用前双重门禁拦截 |
+| 下一步 | 进入 **16.3 上下文与知识接口**（在 L1/L2/L3 上接来源、访问范围、有效期、撤回与预算） |
+| 提交号与学习时长 | `study(stage-16.2)`；2026-12-08 预习 `13:08 ~ 13:20`（12m）+ 编码验收 `13:20 ~ 13:30`（10m） |

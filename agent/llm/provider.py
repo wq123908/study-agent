@@ -21,6 +21,13 @@ from agent.data_policy import (
 from agent.observability.tracer import current_trace, span
 from agent.message import ASSISTANT, Message, ToolCallItem
 
+from agent.llm.capabilities import (
+    CapabilityRequirements,
+    CompatibilityReport,
+    ModelCapability,
+    ModelCapabilityRegistry,
+)
+
 logger = logging.getLogger(__name__)
 
 RETRYABLE_ERRORS = (
@@ -80,10 +87,14 @@ class AsyncLLM:
         *,
         data_policy: DataEgressPolicy | None = None,
         purpose: DataPurpose = DataPurpose.GENERATION,
+        capability_registry: ModelCapabilityRegistry | None = None,
+        allow_unknown_model: bool = True,
     ) -> None:
         self.config = config
         self.data_policy: DataEgressPolicy = data_policy or AllowAllDataPolicy()
         self.purpose = purpose
+        self.capability_registry = capability_registry
+        self.allow_unknown_model = allow_unknown_model
         self.client = client or AsyncOpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
@@ -114,6 +125,59 @@ class AsyncLLM:
             models.append(self.config.fallback_model)
         return models
 
+    def validate_models(
+        self,
+        requirements: CapabilityRequirements,
+        *,
+        allow_unknown: bool | None = None,
+    ) -> CompatibilityReport | None:
+        """显式预检当前配置的主备模型组合；未绑定能力注册表时返回 None。"""
+        if self.capability_registry is None:
+            return None
+        return self.capability_registry.validate_pair(
+            self.config.model,
+            requirements,
+            fallback_model=self.config.fallback_model or None,
+            allow_unknown=(
+                self.allow_unknown_model
+                if allow_unknown is None
+                else allow_unknown
+            ),
+        )
+
+    def _check_call_capabilities(
+        self,
+        model: str,
+        *,
+        require_streaming: bool,
+        require_tools: bool,
+        role: str,
+    ) -> None:
+        """发起底层 SDK 请求前的能力门禁，不兼容时立即抛 ModelCapabilityError。"""
+        if self.capability_registry is None:
+            return
+        required: set[str] = set()
+        if require_streaming:
+            required.add(ModelCapability.STREAMING.value)
+        if require_tools:
+            required.add(ModelCapability.TOOL_CALLING.value)
+        reqs = CapabilityRequirements(required=frozenset(required))
+        _, issues = self.capability_registry.check_model(
+            model,
+            reqs,
+            role=role,
+            allow_unknown=self.allow_unknown_model,
+            enforce_required=True,
+        )
+        if any(item.severity == "error" for item in issues):
+            from agent.llm.capabilities import ModelCapabilityError
+
+            raise ModelCapabilityError(
+                issues,
+                primary_model=self.config.model,
+                fallback_model=self.config.fallback_model or None,
+            )
+
     async def _backoff(self, attempt: int) -> None:
         delay = min(8.0, 0.5 * 2 ** (attempt - 1)) + random.uniform(0, 0.25)
         await asyncio.sleep(delay)
@@ -128,6 +192,12 @@ class AsyncLLM:
         last_error: BaseException | None = None
         temp = self.config.temperature if temperature is None else temperature
         for idx, model in enumerate(self._models()):
+            self._check_call_capabilities(
+                model,
+                require_streaming=False,
+                require_tools=False,
+                role="fallback" if idx > 0 else "primary",
+            )
             safe_messages, redacted = self._prepare_messages(
                 messages,
                 model=model,
@@ -203,6 +273,12 @@ class AsyncLLM:
     ) -> AsyncIterator[LLMEvent]:
         last_error: BaseException | None = None
         for idx, model in enumerate(self._models()):
+            self._check_call_capabilities(
+                model,
+                require_streaming=True,
+                require_tools=bool(tools),
+                role="fallback" if idx > 0 else "primary",
+            )
             safe_messages, redacted = self._prepare_messages(
                 messages,
                 model=model,

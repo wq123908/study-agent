@@ -32,6 +32,12 @@ from agent.tools import (
 from agent.tools.executor import FaultInjector
 from agent.tools.policy import ToolPolicy
 
+from agent.llm.capabilities import (
+    CapabilityRequirements,
+    ModelCapabilityRegistry,
+    default_capability_registry,
+)
+
 DEFAULT_SYSTEM_PROMPT = (
     "你是小助手，一个由 DeepSeek 模型驱动的中文 AI 助手。"
     "如果有人问你的身份或底层模型，如实说明你是基于 DeepSeek 的助手，不要声称自己是其他公司的模型。"
@@ -63,6 +69,8 @@ def build_agent(
     agent_id: str | None = None,
     agent_version: str | None = None,
     config_hash: str | None = None,
+    capability_registry: ModelCapabilityRegistry | None = None,
+    allow_unknown_model: bool = True,
 ) -> Agent:
     """按配置组装完整 Agent；所有外部依赖与安全/执行/回执策略均支持统一注入。"""
     if llm is None:
@@ -70,6 +78,8 @@ def build_agent(
             config,
             data_policy=data_policy,
             purpose=llm_purpose,
+            capability_registry=capability_registry,
+            allow_unknown_model=allow_unknown_model,
         )
     elif data_policy is not None and not isinstance(
         llm,
@@ -131,7 +141,7 @@ def build_agent(
         agent_version=agent_version,
         config_hash=config_hash,
     )
-    
+
 def build_agent_from_spec(
     config: Config,
     spec: AgentSpec,
@@ -150,6 +160,9 @@ def build_agent_from_spec(
     retry_policy: RetryPolicy | None = None,
     default_budget: RunBudget | None = None,
     receipt_store: ActionReceiptStore | None = None,
+    capability_registry: ModelCapabilityRegistry | None = None,
+    validate_capabilities: bool | None = None,
+    allow_unknown_model: bool = False,
 ) -> Agent:
     """按 AgentSpec 装配运行实例：不修改原 config，工具策略按 AND 交集叠加。"""
     effective_config = replace(
@@ -182,6 +195,32 @@ def build_agent_from_spec(
         ),
     ).validate()
 
+    tool_registry = registry or default_registry()
+    should_validate = (
+        validate_capabilities
+        if validate_capabilities is not None
+        else capability_registry is not None
+    )
+    active_cap_registry = capability_registry
+    if should_validate:
+        active_cap_registry = capability_registry or default_capability_registry()
+        if spec.allowed_tools is not None:
+            has_tools = bool(spec.allowed_tools - spec.denied_tools)
+        else:
+            has_tools = bool(set(tool_registry.names()) - spec.denied_tools)
+        reqs = CapabilityRequirements.from_agent_spec(
+            spec,
+            min_context_tokens=effective_config.context_max_tokens,
+            has_tools=has_tools,
+            require_streaming=True,
+        )
+        active_cap_registry.validate_pair(
+            effective_config.model,
+            reqs,
+            fallback_model=effective_config.fallback_model or None,
+            allow_unknown=allow_unknown_model,
+        )
+
     merged_policy = CompositeToolPolicy.merge(
         spec.to_tool_policy(),
         policy,
@@ -195,7 +234,7 @@ def build_agent_from_spec(
     return build_agent(
         effective_config,
         llm=llm,
-        registry=registry,
+        registry=tool_registry,
         store=store,
         long_term=long_term,
         exporters=exporters,
@@ -213,4 +252,6 @@ def build_agent_from_spec(
         agent_id=spec.agent_id,
         agent_version=spec.version,
         config_hash=spec.config_hash,
+        capability_registry=active_cap_registry,
+        allow_unknown_model=allow_unknown_model,
     )
