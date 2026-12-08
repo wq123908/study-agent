@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -29,6 +30,17 @@ from agent.execution_policy import (
 )
 from agent.engine.guardrails import LoopGuard, validate_user_input
 from agent.llm.provider import LLMClient, LLMError
+from agent.hooks import (
+    BaseExtension,
+    ExtensionHook,
+    HookBlockedError,
+    HookEmitResult,
+    HookError,
+    HookExecutionError,
+    HookManager,
+    HookStage,
+    coerce_hook_manager,
+)
 from agent.memory.knowledge import AccessScope
 from agent.memory.manager import MemoryManager
 from agent.memory.store import InvalidSessionId
@@ -96,6 +108,7 @@ class Agent:
         agent_id: str | None = None,
         agent_version: str | None = None,
         config_hash: str | None = None,
+        hooks: HookManager | Iterable[ExtensionHook | BaseExtension] | None = None,
     ) -> None:
         self.llm = llm
         self.memory = memory
@@ -119,6 +132,8 @@ class Agent:
         self.agent_version = agent_version
         self.config_hash = config_hash
         self._run_sources: dict[str, list[dict[str, Any]]] = {}
+        self.hooks: HookManager = coerce_hook_manager(hooks)
+        self._run_hook_errors: dict[str, list[dict[str, Any]]] = {}
 
     # ================================================================== 底层原子零件
     async def _call_llm(
@@ -157,6 +172,20 @@ class Agent:
                     "content": extra_notice,
                 }
             ]
+        before_model = await self._emit_hook(
+            HookStage.BEFORE_MODEL,
+            payload={
+                "query": query,
+                "messages": messages,
+                "tools": tools,
+                "sources": [s.to_record() for s in bundle.sources],
+            },
+            run_id=run_id,
+            session_id=state.session_id,
+            user_id=state.user_id,
+        )
+        messages = before_model.payload["messages"]
+        tools = before_model.payload["tools"]
         completed: Message | None = None
         async for ev in self.llm.stream_chat(
             messages,
@@ -182,6 +211,18 @@ class Agent:
                     tracker.add_usage(ev.usage)
         if completed is None:
             raise LLMError("模型未返回完整消息")
+        await self._emit_hook(
+            HookStage.AFTER_MODEL,
+            payload={
+                "query": query,
+                "message": completed,
+                "content": completed.content,
+                "tool_calls": [tc.name for tc in completed.tool_calls],
+            },
+            run_id=run_id,
+            session_id=state.session_id,
+            user_id=state.user_id,
+        )
         yield completed
 
     def _build_tool_context(
@@ -234,16 +275,51 @@ class Agent:
         tracker: BudgetTracker | None = None,
     ) -> AsyncIterator[AgentEvent]:
         rejected = rejected or set()
-        runnable = [
+        raw_runnable = [
             c
             for c in calls
             if c.id not in blocked and c.id not in rejected
         ]
         if token is not None:
             token.check()
+
+        effective_map: dict[str, ToolCallItem] = {}
+        runnable: list[ToolCallItem] = []
+        for c in raw_runnable:
+            before_tool = await self._emit_hook(
+                HookStage.BEFORE_TOOL,
+                payload={
+                    "tool_call_id": c.id,
+                    "name": c.name,
+                    "arguments": c.arguments,
+                    "invocation_source": invocation_source,
+                },
+                run_id=run_id,
+                session_id=state.session_id,
+                user_id=state.user_id,
+            )
+            updated_args = before_tool.payload["arguments"]
+            if not isinstance(updated_args, str):
+                raise ValueError(
+                    f"BEFORE_TOOL Hook 改写的 arguments 必须是 JSON 字符串，"
+                    f"实际为 {type(updated_args).__name__}"
+                )
+            eff = (
+                ToolCallItem(
+                    id=c.id,
+                    name=c.name,
+                    arguments=updated_args,
+                )
+                if updated_args != c.arguments
+                else c
+            )
+            effective_map[c.id] = eff
+            runnable.append(eff)
+
         if tracker is not None and runnable:
             tracker.consume_tool_call(len(runnable))
         for c in calls:
+            eff = effective_map.get(c.id, c)
             status = (
                 "blocked"
                 if c.id in blocked
@@ -254,9 +330,9 @@ class Agent:
             yield AgentEvent(
                 type=TOOL_CALL_START,
                 data={
-                    "tool_call_id": c.id,
-                    "name": c.name,
-                    "arguments": c.arguments,
+                    "tool_call_id": eff.id,
+                    "name": eff.name,
+                    "arguments": eff.arguments,
                     "status": status,
                 },
             )
@@ -275,27 +351,49 @@ class Agent:
         results = {r.tool_call_id: r for r in batch}
 
         for c in calls:
+            eff = effective_map.get(c.id, c)
             if c.id in blocked:
                 content = DUPLICATE_CALL_NOTICE
                 ok = False
                 error_type: str | None = "duplicate_call"
                 duration = 0.0
+                skipped_reason: str | None = "duplicate_call"
             elif c.id in rejected:
                 content = REJECTED_NOTICE
                 ok = False
                 error_type = "rejected"
                 duration = 0.0
+                skipped_reason = "rejected"
             else:
                 r = results[c.id]
                 content = r.content
                 ok = r.ok
                 error_type = r.error_type
                 duration = r.duration_ms
+                skipped_reason = None
+            after_tool = await self._emit_hook(
+                HookStage.AFTER_TOOL,
+                payload={
+                    "tool_call_id": eff.id,
+                    "name": eff.name,
+                    "arguments": eff.arguments,
+                    "ok": ok,
+                    "error_type": error_type,
+                    "content": content,
+                    "duration_ms": duration,
+                    "invocation_source": invocation_source,
+                    "skipped_reason": skipped_reason,
+                },
+                run_id=run_id,
+                session_id=state.session_id,
+                user_id=state.user_id,
+            )
+            content = str(after_tool.payload["content"])
             working.append(
                 Message(
                     role=TOOL,
-                    tool_call_id=c.id,
-                    name=c.name,
+                    tool_call_id=eff.id,
+                    name=eff.name,
                     content=content,
                     metadata={
                         "ok": ok,
@@ -307,8 +405,8 @@ class Agent:
             yield AgentEvent(
                 type=TOOL_CALL_RESULT,
                 data={
-                    "tool_call_id": c.id,
-                    "name": c.name,
+                    "tool_call_id": eff.id,
+                    "name": eff.name,
                     "ok": ok,
                     "error_type": error_type,
                     "duration_ms": duration,
@@ -464,6 +562,78 @@ class Agent:
         """查询指定运行实际注入模型上下文的全部来源记录（深拷贝）。"""
         return copy.deepcopy(self._run_sources.get(run_id, []))
 
+    def _record_hook_audit(
+        self,
+        run_id: str | None,
+        invocations: tuple[Any, ...],
+        errors: tuple[Any, ...],
+    ) -> None:
+        if errors:
+            err_records = [e.to_record() for e in errors]
+            if run_id is not None:
+                self._run_hook_errors.setdefault(
+                    run_id,
+                    [],
+                ).extend(err_records)
+            if (tr := current_trace()) is not None:
+                tr.attributes.setdefault(
+                    "hook_errors",
+                    [],
+                ).extend(err_records)
+        if invocations and (tr := current_trace()) is not None:
+            tr.attributes.setdefault(
+                "hook_invocations",
+                [],
+            ).extend(inv.to_record() for inv in invocations)
+
+    async def _emit_hook(
+        self,
+        stage: HookStage,
+        *,
+        payload: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
+        user_id: str | None = None,
+        suppress_errors: bool = False,
+    ) -> HookEmitResult:
+        if not self.hooks.has_hooks(stage):
+            return HookEmitResult(
+                stage=stage,
+                payload=dict(payload or {}),
+                metadata={},
+            )
+        tr = current_trace()
+        try:
+            result = await self.hooks.emit(
+                stage,
+                payload=payload,
+                run_id=run_id,
+                session_id=session_id,
+                user_id=user_id,
+                trace_id=tr.trace_id if tr is not None else None,
+                agent_id=self.agent_id,
+                agent_version=self.agent_version,
+                config_hash=self.config_hash,
+                suppress_errors=suppress_errors,
+            )
+        except HookError as exc:
+            self._record_hook_audit(
+                run_id,
+                exc.invocations,
+                exc.errors,
+            )
+            raise
+        self._record_hook_audit(
+            run_id,
+            result.invocations,
+            result.errors,
+        )
+        return result
+
+    def get_run_hook_errors(self, run_id: str) -> list[dict[str, Any]]:
+        """查询指定运行期间记录的 Hook 异常审计列表（深拷贝）。"""
+        return copy.deepcopy(self._run_hook_errors.get(run_id, []))
+
     async def list_runs(self, session_id: str) -> list[RunRecord]:
         return await self.run_store.list_by_session(session_id)
 
@@ -582,13 +752,14 @@ class Agent:
         tokens = activate_trace(trace)
         self._running.add(session_id)
         error: str | None = None
+        error_code: str | None = None
         active_run_id: str | None = run_id
 
         async def _consume(
             rid: str | None,
             tok: CancellationToken | None,
         ) -> AsyncIterator[AgentEvent]:
-            nonlocal error
+            nonlocal error, error_code
             yield AgentEvent(
                 type=RUN_START,
                 data={
@@ -600,15 +771,41 @@ class Agent:
                     "config_hash": self.config_hash,
                 },
             )
+            await self._emit_hook(
+                HookStage.BEFORE_TASK,
+                payload={
+                    "name": name,
+                    "input": trace_input,
+                    "is_resume": resume_input is not None,
+                },
+                run_id=rid,
+                session_id=session_id,
+                user_id=user_id,
+            )
             async for event in body_fn(
                 rid,
                 tok,
             ):
                 if event.type == DONE:
+                    after_task = await self._emit_hook(
+                        HookStage.AFTER_TASK,
+                        payload={
+                            "outcome": "completed",
+                            "content": event.data.get("content", ""),
+                            "steps": event.data.get("steps", 0),
+                            "truncated": event.data.get("truncated", False),
+                            "usage": dict(trace.usage),
+                        },
+                        run_id=rid,
+                        session_id=session_id,
+                        user_id=user_id,
+                    )
+                    final_content = str(after_task.payload["content"])
+                    event.data["content"] = final_content
                     if rid is not None:
                         await self._complete_run(
                             rid,
-                            content=event.data.get("content", ""),
+                            content=final_content,
                             steps=event.data.get("steps", 0),
                             truncated=event.data.get("truncated", False),
                             trace=trace,
@@ -619,12 +816,24 @@ class Agent:
                         usage=dict(trace.usage),
                         duration_ms=round((time.time() - trace.start) * 1000, 1),
                     )
-                    trace.output = event.data.get("content")
+                    trace.output = final_content
                 elif event.type == APPROVAL_REQUIRED:
                     event.data["run_id"] = rid
                     event.data["trace_id"] = trace.trace_id
                     trace.attributes["status"] = RunStatus.WAITING_APPROVAL.value
+                    await self._emit_hook(
+                        HookStage.AFTER_TASK,
+                        payload={
+                            "outcome": "waiting_approval",
+                            "pending_tools": list(event.data.get("pending_tools", [])),
+                            "wait_id": event.data.get("wait_id"),
+                        },
+                        run_id=rid,
+                        session_id=session_id,
+                        user_id=user_id,
+                    )
                 elif event.type == "error":
+                    error_code = event.data.get("code") or "error"
                     error = event.data.get("message")
                 yield event
 
@@ -671,6 +880,7 @@ class Agent:
                     user_id,
                 )
                 if state.status == RunStatus.WAITING_APPROVAL:
+                    error_code = "approval_pending"
                     error = "approval_pending"
                     yield AgentEvent(
                         type=RUN_START,
@@ -711,12 +921,14 @@ class Agent:
                 ):
                     yield ev
         except InvalidSessionId as exc:
+            error_code = "invalid_session_id"
             error = str(exc)
             yield error_event(
                 "invalid_session_id",
                 str(exc),
             )
         except RunAlreadyActiveError as exc:
+            error_code = "run_busy"
             error = str(exc)
             yield error_event(
                 "run_busy",
@@ -725,6 +937,7 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         except WaitMismatchError as exc:
+            error_code = "wait_mismatch"
             error = str(exc)
             yield error_event(
                 "wait_mismatch",
@@ -733,6 +946,7 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         except RunCancelledError as exc:
+            error_code = "run_cancelled"
             error = str(exc)
             yield error_event(
                 "run_cancelled",
@@ -741,6 +955,7 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         except RunDeadlineExceededError as exc:
+            error_code = "run_deadline_exceeded"
             error = str(exc)
             yield error_event(
                 "run_deadline_exceeded",
@@ -749,6 +964,7 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         except DataPolicyViolationError as exc:
+            error_code = "data_policy_blocked"
             error = str(exc)
             if active_run_id is not None:
                 await self._fail_run(
@@ -764,6 +980,7 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         except LLMError as exc:
+            error_code = "llm_error"
             error = str(exc)
             if active_run_id is not None:
                 await self._fail_run(
@@ -780,6 +997,7 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         except BudgetExceededError as exc:
+            error_code = "budget_exceeded"
             error = str(exc)
             if active_run_id is not None:
                 await self._fail_run(
@@ -798,6 +1016,7 @@ class Agent:
                 used=exc.used,
             )
         except LoopTrippedError as exc:
+            error_code = "loop_guard_tripped"
             error = str(exc)
             if active_run_id is not None:
                 await self._fail_run(
@@ -814,7 +1033,45 @@ class Agent:
                 violations=exc.violations,
                 max_violations=exc.max_violations,
             )
+        except HookBlockedError as exc:
+            error_code = exc.code
+            error = str(exc)
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code=exc.code,
+                    message=error,
+                    trace=trace,
+                )
+            yield error_event(
+                exc.code,
+                error,
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+                hook_name=exc.hook_name,
+                stage=exc.stage,
+            )
+        except HookExecutionError as exc:
+            error_code = "hook_error"
+            error = str(exc)
+            if active_run_id is not None:
+                await self._fail_run(
+                    active_run_id,
+                    code="hook_error",
+                    message=error,
+                    trace=trace,
+                )
+            yield error_event(
+                "hook_error",
+                error,
+                run_id=active_run_id,
+                trace_id=trace.trace_id,
+                hook_name=exc.hook_name,
+                stage=exc.stage,
+                cause_type=exc.cause_type,
+            )
         except Exception as exc:
+            error_code = "internal_error"
             error = f"{type(exc).__name__}: {exc}"
             if active_run_id is not None:
                 await self._fail_run(
@@ -831,6 +1088,18 @@ class Agent:
                 trace_id=trace.trace_id,
             )
         finally:
+            if error is not None:
+                await self._emit_hook(
+                    HookStage.ON_ERROR,
+                    payload={
+                        "code": error_code or "error",
+                        "message": error,
+                    },
+                    run_id=active_run_id,
+                    session_id=session_id,
+                    user_id=user_id,
+                    suppress_errors=True,
+                )
             self._running.discard(session_id)
             self.tracer.finish_trace(
                 trace,

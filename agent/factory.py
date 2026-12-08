@@ -1,5 +1,6 @@
 """组装工厂：根据 Config 一站式构建 Agent（CLI / API / 评测共用）。"""
 from __future__ import annotations
+from collections.abc import Iterable
 from dataclasses import replace
 
 from agent.agent_spec import AgentSpec, CompositeToolPolicy
@@ -7,6 +8,11 @@ from agent.config import Config
 from agent.data_policy import DataEgressPolicy, DataPurpose
 from agent.engine.core import Agent
 from agent.execution_policy import RetryPolicy, RunBudget
+from agent.hooks import (
+    BaseExtension,
+    ExtensionHook,
+    HookManager,
+)
 from agent.llm.provider import AsyncLLM, LLMClient, PolicyEnforcingLLM
 from agent.run_store import JsonFileRunStore, RunStore
 from agent.memory import (
@@ -75,6 +81,7 @@ def build_agent(
     allow_unknown_model: bool = True,
     knowledge_store: KnowledgeStore | None = None,
     knowledge_policy: KnowledgePolicy | None = None,
+    hooks: HookManager | Iterable[ExtensionHook | BaseExtension] | None = None,
 ) -> Agent:
     """按配置组装完整 Agent；所有外部依赖与安全/执行/回执策略均支持统一注入。"""
     if llm is None:
@@ -146,6 +153,7 @@ def build_agent(
         agent_id=agent_id,
         agent_version=agent_version,
         config_hash=config_hash,
+        hooks=hooks,
     )
 
 def build_agent_from_spec(
@@ -171,6 +179,7 @@ def build_agent_from_spec(
     allow_unknown_model: bool = False,
     knowledge_store: KnowledgeStore | None = None,
     knowledge_policy: KnowledgePolicy | None = None,
+    hooks: HookManager | Iterable[ExtensionHook | BaseExtension] | None = None,
 ) -> Agent:
     """按 AgentSpec 装配运行实例：不修改原 config，工具策略按 AND 交集叠加。"""
     effective_config = replace(
@@ -264,4 +273,5 @@ def build_agent_from_spec(
         allow_unknown_model=allow_unknown_model,
         knowledge_store=knowledge_store,
         knowledge_policy=knowledge_policy,
+        hooks=hooks,
     )
