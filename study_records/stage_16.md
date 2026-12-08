@@ -1,6 +1,6 @@
 # 阶段 16 学习记录
 
-阶段主题为 **Agent 定义、上下文与编排**。文档创建于 2026-12-08，当前状态为 **🔄 进行中（16.1–16.4 已完成，待开始 16.5 Workflow 与 ReAct 组合）**。
+阶段主题为 **Agent 定义、上下文与编排**。文档创建于 2026-12-08，当前状态为 **🔄 进行中（16.1–16.4 已完成，进行 16.5 Workflow 与 ReAct 组合）**。
 
 ## 目标与全局位置
 
@@ -25,8 +25,8 @@ Config（环境层） + AgentSpec（16.1 定义与配置版本）
 | 16.1 | Agent 定义与配置版本 | ✅ 已完成 | `fc2c294` |
 | 16.2 | 模型能力匹配 | ✅ 已完成 | `debae0d` |
 | 16.3 | 上下文与知识接口 | ✅ 已完成 | `3a0d728` |
-| 16.4 | 通用扩展点 | ✅ 已完成 | 待补录 |
-| 16.5 | Workflow 与 ReAct 组合 | ⏳ 待开始 | 待提交 |
+| 16.4 | 通用扩展点 | ✅ 已完成 | `89c38f0` |
+| 16.5 | Workflow 与 ReAct 组合 | 🔄 进行中 | 待提交 |
 | 16.6 | 定义与编排联验 | ⏳ 待开始 | 待提交 |
 
 ---
@@ -182,4 +182,43 @@ Config（环境层） + AgentSpec（16.1 定义与配置版本）
 | 问题与修复 | 审查并经用户授权代为修复 5 处问题：① `agent/hooks.py` 补回 `logger = logging.getLogger(__name__)`；② `agent/engine/core.py` 清除 `Agent.__init__` 重复形参（`agent_id`/`agent_version`/`config_hash`）与重复属性赋值；③ 恢复误删的 `get_run_sources()`；④ 恢复 `_guarded_run` 误删的 `try ... except ... finally` 主体并补齐 `error_code` / `HookBlockedError` / `HookExecutionError` / `ON_ERROR`；⑤ `agent/factory.py` 补齐 `hooks` 导入与透传 |
 | 掌握情况 | 已掌握生命周期 Hook 注册调度（`(priority, seq)` 升序、同步/异步兼容、`timeout`）、“显式策略阻断 `HookDecision.block`”与“扩展自身崩溃 `fail_open`/`fail_closed`”的语义分离、`AFTER_TASK` 置于 `_complete_run` 前保持终态一致、`ON_ERROR` 抑制二次异常及跨 Agent 复用与 `agent_ids` 过滤 |
 | 下一步 | 进入 **16.5 Workflow 与 ReAct 组合**（确定性步骤 / 工具步骤 / 条件分支 / 并行扇出 / 子流程 / `ReActStep`，共享 `run_id` 与取消/失败传播） |
-| 提交号与学习时长 | 待补录；2026-12-08 编码与验收 `14:12 ~ 14:28`（16m；`14:28 ~ 15:15` 间隔未计入） |
+| 提交号与学习时长 | `89c38f0`；2026-12-08 编码与验收 `14:12 ~ 14:28`（16m；`14:28 ~ 15:15` 间隔未计入） |
+
+---
+
+## 16.5 Workflow 与 ReAct 组合
+
+### 模块设计与改动文件
+
+- **新增 `agent/workflow.py`**（单文件高内聚模块，**不修改 `agent/engine/core.py` 与 `agent/factory.py`**，直接复用 13–16.4 全部内核能力）：
+  - 状态与记录：`StepStatus`（`SUCCEEDED` / `FAILED` / `WAITING` / `CANCELLED` / `SKIPPED`）、`StepError`、`StepExecutionRecord`（含全路径 `path` 与 `child_run_id`）、`StepResult`、`WorkflowContext`、`Workflow`、`WorkflowResult`
+  - 异常：`WorkflowError`、`WorkflowValidationError`、`WorkflowStepError`
+  - 六类可组合步骤原语（统一实现 `WorkflowStep` 协议）：
+    - `FunctionStep`：确定性同步/异步 Python 步骤（支持单步 `timeout` 与 `CancellationToken` 双重等待）
+    - `ToolStep`：确定性工具步骤（复用 `ToolExecutor.execute_one`，保留阶段 15 校验/授权/数据策略/重试/回执；支持 `fail_on_error` 配合下游 `BranchStep` 路由）
+    - `BranchStep`：多路条件分支 + `BranchStep.if_else()` 便捷构造（未命中且无 `default` 返回 `SKIPPED`）
+    - `ParallelStep`：并行扇出与汇合（子 `CancellationToken` 联动、`fail_fast=True` 立即取消兄弟任务防泄漏、可选 `max_concurrency` 与 `reducer`、分支只读快照隔离 `outputs`）
+    - `SubWorkflowStep`：嵌套子流程（共享同一父 `run_id` 与 `CancellationToken`，独立子命名空间防 `outputs` 键冲突，支持 `input_mapper` / `output_mapper`）
+    - `ReActStep`：包装既有 `Agent`（自动隔离合法 `session_id` 防并行 `session_busy`、传播 `deadline_at` 与 `CancellationToken` 联动 `agent.cancel_run(child_run_id)`、汇总 `child_run_id` 与 `get_run_sources(child_run_id)`、原生支持 `waiting_approval` 挂起与 `resume_run` 恢复）
+  - 编排执行器：`WorkflowRunner`（复用 `RunStore` / `RunLifecycle` / `RunWaitManager` / `RunController` / `Tracer` / `HookManager`，提供 `run()`、`resume_approval()`、`cancel()`、`get_run()`；挂起时通过 `update_checkpoint()` 原子持久化已完成步骤与 `outputs`，跨实例恢复时不重跑已完成步骤）
+
+### 预期验收
+
+- 顺序 + `FunctionStep` + `ToolStep` + `BranchStep`：按条件命中分支并跳过未命中分支，结果汇合正确，`RunRecord.phase == COMPLETED`。
+- `ParallelStep`：多分支真正并发执行并按声明顺序汇总 `StepExecutionRecord`；`fail_fast=True` 时单分支失败立即取消兄弟分支（无孤儿任务）。
+- `SubWorkflowStep`：嵌套子流程共享同一父 `run_id`，`path` 反映完整层级（如 `sub/inner`），子流程 `outputs` 与父流程命名空间隔离。
+- `ReActStep` 挂起与跨重启恢复：前置步骤 → 触发高危工具审批的 `ReActStep` → 后置汇总步骤；挂起时父运行落 `WAITING` 且 `pending_wait` / `checkpoint` 持久化；新 `WorkflowRunner` 调 `resume_approval(approve=True)` 后**不重跑前置步骤**，恢复同一 `child_run_id` 并执行后置步骤直至 `COMPLETED`，汇总 `child_run_ids` 与 `sources`。
+- 取消与截止传播：`runner.cancel(run_id)` 与 `deadline_at` 沿 `CancellationToken` 穿透 `FunctionStep` / `ParallelStep` / `ReActStep`（父取消联动 `agent.cancel_run(child_run_id)`），父运行分别落 `CANCELLED` / `FAILED`。
+- 16.4 `HookManager` 复用与 `py -m pytest -q` 全量回归（`92 passed`）通过。
+
+### 实际记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 当前状态 | 已开始（2026-12-08 15:15） |
+| 实际改动文件 | 待填写 |
+| 实际命令与输出 | 待填写 |
+| 问题与修复 | 待填写 |
+| 掌握情况 | 待填写 |
+| 下一步 | 待填写 |
+| 提交号与学习时长 | 待填写 |
